@@ -1,19 +1,17 @@
 use std::path::Path;
 
 use crate::models::exif::ExifInfo;
-use crate::services::raw_decoders::bmp_decoder::BmpDecoder;
+use crate::services::raw_decoders::bmp_decoder;
 
 // ── Read ──────────────────────────────────────────────────────────────────────
 
 /// Read basic image info from a BMP file.
 ///
 /// BMP format does not support EXIF metadata. This function extracts only
-/// basic image dimensions (width/height) from the BMP header.
+/// basic image dimensions (width/height) from the 54-byte BMP header.
 pub fn read_exif_bmp(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
-    let decoder = BmpDecoder::new(file_path)
-        .map_err(|e| crate::error::AppError::General(format!("Failed to decode BMP: {}", e)))?;
-
-    let (width, height) = decoder.get_image_dimensions();
+    let (width, height) = bmp_decoder::read_bmp_dimensions(file_path)
+        .map_err(|e| crate::error::AppError::General(format!("Failed to read BMP header: {}", e)))?;
 
     Ok(ExifInfo {
         image_width: Some(width),

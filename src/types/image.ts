@@ -4,6 +4,7 @@ export interface ImageGroup {
   baseName: string
   jpgPath: string | null
   rawPath: string | null
+  allPaths: string[]
   fileCount: number
   isHdr: boolean
   modifiedTime: string | null
@@ -19,10 +20,16 @@ export interface SortOptions {
   order: SortOrder
 }
 
-/// 后端 read_exif_batch / exif-ready 事件的单项结果（字段 snake_case）。
+/// 后端 read_exif_batch 聚合事件中的单项元数据结果。
 export interface ExifBatchResult {
-  session_id: string
-  base_name: string
-  exif_info: ExifInfo | null
+  baseName: string
+  exifInfo: ExifInfo | null
+  isHdr: boolean
   error: string | null
+}
+
+/// 后端 `exif-batch-ready` 聚合事件负载。
+export interface ExifBatchEvent {
+  sessionId: string
+  items: ExifBatchResult[]
 }

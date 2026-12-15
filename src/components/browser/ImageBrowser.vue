@@ -3,8 +3,8 @@ import { ref, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { FolderOpen, Image, RefreshCw, ChevronUp } from 'lucide-vue-next'
-import type { ImageGroup, SortField, SortOrder, ExifBatchResult } from '../../types/image'
-import type { ExifInfo, ExifWriteResult } from '../../types/exif'
+import type { ImageGroup, SortField, SortOrder, ExifBatchEvent } from '../../types/image'
+import type { ExifWriteRequest, ExifWriteResult } from '../../types/exif'
 import type { HdrConvertResult, HdrPlan } from '../../types/hdr'
 import type {
   BrowserEntry,
@@ -12,17 +12,20 @@ import type {
   FolderItem,
 } from '../../types/folder'
 import { folderKey } from '../../types/folder'
+import { buildThumbnailUrl } from '../../utils/mediaUrl'
 import ImageThumbnail from './ImageThumbnail.vue'
 import FolderThumbnail from './FolderThumbnail.vue'
 import ContextMenu from '../common/ContextMenu.vue'
 import ExifDialog from '../common/ExifDialog.vue'
 import HdrConvertDialog from '../common/HdrConvertDialog.vue'
-import type { ExifWriteRequest } from '../common/ExifDialog.vue'
 import { useContextMenu } from '../../composables/useContextMenu'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import { useAppState } from '../../stores/appState'
 
 const appState = useAppState()
+
+/// 复用自然序 Collator（支持 IMG_2 排在 IMG_10 之前，且比循环内 localeCompare 快一个数量级）
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 /// 获取图片的排序时间（优先使用 EXIF 时间，其次文件创建时间）
 function getSortTime(image: ImageGroup): string | null {
@@ -54,9 +57,7 @@ function sortImages(
 
   switch (sortField) {
     case 'name':
-      sorted.sort((a, b) => {
-        return a.baseName.toLowerCase().localeCompare(b.baseName.toLowerCase())
-      })
+      sorted.sort((a, b) => nameCollator.compare(a.baseName, b.baseName))
       break
     case 'date':
       sorted.sort((a, b) => {
@@ -66,21 +67,15 @@ function sortImages(
         if (!timeA && !timeB) return 0
         if (!timeA) return 1
         if (!timeB) return -1
-        return timeA.localeCompare(timeB)
+        return timeA < timeB ? -1 : timeA > timeB ? 1 : 0
       })
       break
     case 'rating':
       if (exifReady) {
-        sorted.sort((a, b) => {
-          const ratingA = getRating(a)
-          const ratingB = getRating(b)
-          return ratingA - ratingB
-        })
+        sorted.sort((a, b) => getRating(a) - getRating(b))
       } else {
         // 加载中降级：按 baseName 占位，避免评分渐进填充触发列表跳动
-        sorted.sort((a, b) => {
-          return a.baseName.toLowerCase().localeCompare(b.baseName.toLowerCase())
-        })
+        sorted.sort((a, b) => nameCollator.compare(a.baseName, b.baseName))
       }
       break
   }
@@ -90,13 +85,6 @@ function sortImages(
   }
 
   return sorted
-}
-
-interface ThumbnailResult {
-  session_id: string
-  base_name: string
-  thumbnail: string | null
-  error: string | null
 }
 
 const props = withDefaults(defineProps<{
@@ -160,7 +148,18 @@ const dragSelectionRect = computed(() => {
     height: Math.abs(currentY - startY),
   }
 })
-const thumbnails = ref<Map<string, string>>(new Map())
+// 仅当原图在本地被就地覆写（如 HDR 转换）时更新该图的缓存版本号，触发 <img> 刷新
+const thumbRevisions = ref<Record<string, number>>({})
+
+function getImageThumbUrl(img: ImageGroup): string | null {
+  const path = img.jpgPath || img.rawPath
+  return buildThumbnailUrl(path, thumbRevisions.value[img.baseName] ?? img.modifiedTime)
+}
+
+function getFolderThumbUrl(folder: FolderItem): string | null {
+  return buildThumbnailUrl(folder.coverPath)
+}
+
 const { menuState, showMenu, hideMenu } = useContextMenu()
 const containerWidth = ref(0)
 const exifDialogVisible = ref(false)
@@ -179,9 +178,7 @@ const images = computed(() => {
 // 文件夹没有 EXIF / 评分，一律按名称排序；升降序只影响文件夹内部顺序，
 // 文件夹整体恒在图片之前（资源管理器习惯，也符合 0.3.0 需求）。
 const sortedFolders = computed(() => {
-  const list = [...folders.value].sort((a, b) =>
-    a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
-  )
+  const list = [...folders.value].sort((a, b) => nameCollator.compare(a.name, b.name))
   if (props.sortOrder === 'desc') list.reverse()
   return list
 })
@@ -340,13 +337,11 @@ async function loadDirectory() {
     rebuildImageIndex()
     selectedIndex.value = -1
     selectedIndices.value.clear()
-    thumbnails.value.clear()
-    // 列表到达：并发启动缩略图与 EXIF 两个批量任务。
-    // 取「当前屏幕顺序」的快照投递：后端严格按传入顺序取任务，
-    // 用未排序的原始列表会让首屏图片排到队列末尾才解码。
+    thumbRevisions.value = {}
+    // 缩略图直接由 <img :src="thumb://..."> 按视口异步调度，无需前端全量派发；
+    // 后台仅按当前屏幕顺序异步拉取 EXIF + HDR 元数据。
     appState.setExifLoading(result.images.length > 0)
     const ordered = entries.value.slice()
-    loadThumbnailsBatch(session, ordered)
     loadExifBatch(session, ordered)
   } catch (e) {
     if (currentSession.value === session) {
@@ -363,52 +358,13 @@ async function loadDirectory() {
   }
 }
 
-async function loadThumbnailsBatch(session: string, ordered: BrowserEntry[]) {
-  // 图片用 baseName、文件夹封面用 folder:<path> 作为回传 key：
-  // 封面文件可能与当前目录图片同名，靠唯一 key 避免事件串台。
-  const payload = ordered
-    .map(entry => {
-      const filePath = entry.kind === 'image'
-        ? (entry.image.jpgPath || entry.image.rawPath)
-        : entry.folder.coverPath
-      return filePath ? { key: entry.key, file_path: filePath } : null
-    })
-    .filter((x): x is { key: string; file_path: string } => x !== null)
-  if (payload.length === 0) return
-
-  const unlisten = await listen<ThumbnailResult>('thumbnail-ready', (event) => {
-    const { session_id, base_name, thumbnail, error } = event.payload
-    // 仅处理当前会话的事件，不匹配一律丢弃
-    if (session_id !== session || currentSession.value !== session) return
-    if (thumbnail) {
-      thumbnails.value.set(base_name, thumbnail)
-    } else if (error) {
-      console.error(`Failed to generate thumbnail for ${base_name}:`, error)
-    }
-  })
-
-  try {
-    await invoke('generate_thumbnails_batch', {
-      filePaths: payload.map(p => p.file_path),
-      keys: payload.map(p => p.key),
-      sessionId: session,
-    })
-  } catch (e) {
-    console.error('Failed to generate thumbnails batch:', e)
-  } finally {
-    unlisten()
-  }
-}
-
-// 两段式加载第二阶段：异步补齐 EXIF。
-// 事件渐进填充 + invoke resolve 后对仍缺失的项做补漏回填（不覆盖已有值，
-// 保护加载期间用户写入的评分）。
+// 异步分批补齐 EXIF 与 HDR 标记（后端单次文件头读取并按 32 条聚合推送 exif-batch-ready）
 async function loadExifBatch(session: string, ordered: BrowserEntry[]) {
-  const items: { base_name: string; file_path: string }[] = []
+  const items: { baseName: string; filePath: string }[] = []
   for (const entry of ordered) {
     if (entry.kind !== 'image') continue
     const filePath = entry.image.jpgPath || entry.image.rawPath
-    if (filePath) items.push({ base_name: entry.image.baseName, file_path: filePath })
+    if (filePath) items.push({ baseName: entry.image.baseName, filePath })
   }
 
   if (items.length === 0) {
@@ -418,32 +374,25 @@ async function loadExifBatch(session: string, ordered: BrowserEntry[]) {
     return
   }
 
-  const unlisten = await listen<ExifBatchResult>('exif-ready', (event) => {
+  const unlisten = await listen<ExifBatchEvent>('exif-batch-ready', (event) => {
     const payload = event.payload
-    if (payload.session_id !== session || currentSession.value !== session) return
-    if (!payload.exif_info) return
-    const img = imageIndex.get(payload.base_name)
-    // 仅填充仍为 null 的项，不覆盖加载期间用户写入的评分
-    if (img && !img.exifInfo) {
-      img.exifInfo = payload.exif_info
+    if (payload.sessionId !== session || currentSession.value !== session) return
+    for (const item of payload.items) {
+      const img = imageIndex.get(item.baseName)
+      if (!img) continue
+      if (item.isHdr) img.isHdr = true
+      // 仅填充仍为 null 的项，不覆盖加载期间用户写入的评分
+      if (item.exifInfo && !img.exifInfo) {
+        img.exifInfo = item.exifInfo
+      }
     }
   })
 
   try {
-    const results = await invoke<ExifBatchResult[]>('read_exif_batch', {
+    await invoke('read_exif_batch', {
       items,
       sessionId: session,
     })
-    if (currentSession.value === session) {
-      // 补漏回填：仅填充 exifInfo 仍为 null 的项
-      for (const r of results) {
-        if (!r.exif_info) continue
-        const img = imageIndex.get(r.base_name)
-        if (img && !img.exifInfo) {
-          img.exifInfo = r.exif_info
-        }
-      }
-    }
   } catch (e) {
     console.error('Failed to read exif batch:', e)
   } finally {
@@ -567,9 +516,15 @@ function closeExifDialog() {
 async function handleExifConfirm(fields: ExifWriteRequest) {
   const selected = selectedImages()
   const filePaths: string[] = []
+  const pathToImage = new Map<string, ImageGroup>()
   selected.forEach(img => {
-    if (img.jpgPath) filePaths.push(img.jpgPath)
-    if (img.rawPath) filePaths.push(img.rawPath)
+    const paths = img.allPaths?.length
+      ? img.allPaths
+      : [img.jpgPath, img.rawPath].filter((p): p is string => !!p)
+    for (const p of paths) {
+      filePaths.push(p)
+      pathToImage.set(p, img)
+    }
   })
 
   closeExifDialog()
@@ -589,15 +544,14 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
     const failed = results.filter(result => !result.success)
     appState.finishTask(taskId, failed.length)
 
-    // 写入完成后重新读取 EXIF，刷新前端缓存的照片信息。
-    for (const img of selected) {
-      const path = img.jpgPath || img.rawPath
-      if (!path) continue
-      try {
-        const updatedExif = await invoke<ExifInfo>('read_exif', { filePath: path })
-        img.exifInfo = updatedExif
-      } catch (e) {
-        console.error('Failed to re-read EXIF for', img.baseName, e)
+    // 直接使用后端随结果回传的 exifInfo 更新缓存，省去 N 次串行 read_exif IPC
+    for (const result of results) {
+      if (!result.success || !result.exifInfo) continue
+      const img = pathToImage.get(result.filePath)
+      if (!img) continue
+      const primaryPath = img.jpgPath || img.rawPath
+      if (result.filePath === primaryPath || !img.exifInfo) {
+        img.exifInfo = result.exifInfo
       }
     }
 
@@ -693,17 +647,22 @@ async function handleHdrConfirm() {
   }
 }
 
-/// 转换完成后就地更新图片组：新 JPG 成为组内 jpgPath 并标记 HDR。
-/// 不重新扫描目录，避免清空当前选择、重新解码全部缩略图。
+/// 转换完成后就地更新图片组：新 JPG 成为组内 jpgPath 并标记 HDR，并刷新该图缩略图版本。
 function applyHdrResults(results: HdrConvertResult[]) {
+  const now = Date.now()
   for (const result of results) {
     if (!result.success || !result.outputPath) continue
     const image = imageIndex.get(baseNameOfPath(result.inputPath))
     if (!image) continue
-    const hadJpg = !!image.jpgPath
     image.jpgPath = result.outputPath
     image.isHdr = true
-    if (!hadJpg) image.fileCount += 1
+    if (!image.allPaths) image.allPaths = []
+    if (!image.allPaths.includes(result.outputPath)) {
+      image.allPaths.push(result.outputPath)
+    }
+    image.fileCount = image.allPaths.length
+    image.modifiedTime = String(now)
+    thumbRevisions.value[image.baseName] = now
   }
 }
 
@@ -803,14 +762,13 @@ watch(rowHeight, () => {
   })
 })
 
-// 拖拽框选：鼠标按下
+// 拖拽框选：记录按下时已有选区（Ctrl 加选时以快照为基准，避免缩小框选时残留）
+let baseDragSelection = new Set<number>()
+
 function onMouseDown(e: MouseEvent) {
-  // 仅处理 grid 模式下的左键拖拽；排除点击在缩略图上的情况
   if (props.mode !== 'grid') return
   if (e.button !== 0) return
   const target = e.target as HTMLElement
-  // 如果点击的是缩略图本身，交由 onImageClick 处理；
-  // 文件夹卡片单击无交互，也不能作为框选起点
   if (target.closest('.image-thumbnail') || target.closest('.folder-thumbnail')) return
 
   const container = browserEl.value
@@ -820,6 +778,7 @@ function onMouseDown(e: MouseEvent) {
   const y = e.clientY - rect.top + (gridScrollerRef.value?.$el?.scrollTop ?? 0)
 
   isDragging.value = false
+  baseDragSelection = e.ctrlKey || e.metaKey ? new Set(selectedIndices.value) : new Set()
   dragRect.value = { startX: x, startY: y, currentX: x, currentY: y }
 
   window.addEventListener('mousemove', onMouseMove)
@@ -848,47 +807,57 @@ function onMouseMove(e: MouseEvent) {
   }
 }
 
-// 拖拽框选：计算与框重叠的图片
+// 拖拽框选：纯数学坐标计算命中单元格（零 DOM 查询、零回流、支持跨虚拟滚动范围框选）
 function updateDragSelection(e: MouseEvent) {
-  if (!dragRect.value || !browserEl.value) return
+  if (!dragRect.value) return
 
-  const container = browserEl.value
-  const containerRect = container.getBoundingClientRect()
-  const scrollTop = gridScrollerRef.value?.$el?.scrollTop ?? 0
+  const cols = itemsPerRow.value
+  const total = entries.value.length
+  if (cols <= 0 || total === 0) return
 
-  // 框选区域（相对于容器，考虑滚动）
+  const width = containerWidth.value || browserEl.value?.clientWidth || 0
+  if (width <= 0) return
+
   const selLeft = Math.min(dragRect.value.startX, dragRect.value.currentX)
   const selTop = Math.min(dragRect.value.startY, dragRect.value.currentY)
   const selRight = Math.max(dragRect.value.startX, dragRect.value.currentX)
   const selBottom = Math.max(dragRect.value.startY, dragRect.value.currentY)
 
-  const newSelected = new Set<number>()
-  const thumbnailEls = container.querySelectorAll<HTMLElement>('.image-thumbnail')
+  const usableWidth = width - GRID_PADDING * 2
+  const colWidth = (usableWidth - (cols - 1) * GRID_GAP) / cols
+  const colStride = colWidth + GRID_GAP
+  const rHeight = rowHeight.value
+  const cardHeight = rHeight - GRID_GAP
+  const topOffset = GRID_PADDING
+  const totalRows = Math.ceil(total / cols)
 
-  thumbnailEls.forEach((el) => {
-    const elRect = el.getBoundingClientRect()
-    const elLeft = elRect.left - containerRect.left
-    const elTop = elRect.top - containerRect.top + scrollTop
-    const elRight = elLeft + elRect.width
-    const elBottom = elTop + elRect.height
+  const minRow = Math.max(0, Math.floor((selTop - topOffset) / rHeight))
+  const maxRow = Math.min(totalRows - 1, Math.floor((selBottom - topOffset) / rHeight))
+  const minCol = Math.max(0, Math.floor((selLeft - GRID_PADDING) / colStride))
+  const maxCol = Math.min(cols - 1, Math.floor((selRight - GRID_PADDING) / colStride))
 
-    // 检测重叠
-    if (elRight > selLeft && elLeft < selRight && elBottom > selTop && elTop < selBottom) {
-      const indexAttr = el.dataset.index
-      if (indexAttr !== undefined) {
-        newSelected.add(parseInt(indexAttr))
+  const nextSelected = e.ctrlKey || e.metaKey ? new Set(baseDragSelection) : new Set<number>()
+
+  for (let row = minRow; row <= maxRow; row++) {
+    const cellTop = topOffset + row * rHeight
+    const cellBottom = cellTop + cardHeight
+    if (cellBottom <= selTop || cellTop >= selBottom) continue
+
+    for (let col = minCol; col <= maxCol; col++) {
+      const idx = row * cols + col
+      if (idx >= total) break
+      const entry = entries.value[idx]
+      if (!entry || entry.kind !== 'image') continue
+
+      const cellLeft = GRID_PADDING + col * colStride
+      const cellRight = cellLeft + colWidth
+      if (cellRight > selLeft && cellLeft < selRight) {
+        nextSelected.add(idx)
       }
     }
-  })
-
-  // Ctrl 键保留已有选择
-  if (e.ctrlKey || e.metaKey) {
-    const combined = new Set(selectedIndices.value)
-    newSelected.forEach(i => combined.add(i))
-    selectedIndices.value = combined
-  } else {
-    selectedIndices.value = newSelected
   }
+
+  selectedIndices.value = nextSelected
 }
 
 // 拖拽框选：鼠标释放
@@ -979,26 +948,37 @@ function updateImageRating(rating: number) {
   }
 }
 
-// 前端直接移除图片
+const JPG_EXT_RE = /\.(jpg|jpeg|png)$/i
+const JPEG_ONLY_RE = /\.(jpg|jpeg)$/i
+const RAW_EXT_RE = /\.(raf|tif|tiff|bmp|dng)$/i
+
+// 前端直接移除已删除的文件路径并同步更新 allPaths / jpgPath / rawPath / fileCount
 function removeImages(paths: string[]) {
   const pathSet = new Set(paths)
+  const currentBaseName = appState.state.currentImage?.baseName ?? null
+  let currentRemoved = false
 
   const newRawImages = rawImages.value.filter(img => {
-    const jpgDeleted = img.jpgPath && pathSet.has(img.jpgPath)
-    const rawDeleted = img.rawPath && pathSet.has(img.rawPath)
+    const existing = img.allPaths?.length
+      ? img.allPaths
+      : [img.jpgPath, img.rawPath].filter((p): p is string => !!p)
+    const remaining = existing.filter(p => !pathSet.has(p))
+    if (remaining.length === existing.length) return true
 
-    if (jpgDeleted && !rawDeleted && img.rawPath) {
-      img.jpgPath = null
-      img.fileCount -= 1
-      return true
-    }
-    if (rawDeleted && !jpgDeleted && img.jpgPath) {
-      img.rawPath = null
-      img.fileCount -= 1
-      return true
+    if (remaining.length === 0) {
+      if (img.baseName === currentBaseName) currentRemoved = true
+      delete thumbRevisions.value[img.baseName]
+      return false
     }
 
-    return !(jpgDeleted || rawDeleted)
+    img.allPaths = remaining
+    img.fileCount = remaining.length
+    const jpgCandidates = remaining.filter(p => JPG_EXT_RE.test(p))
+    img.jpgPath = jpgCandidates.find(p => JPEG_ONLY_RE.test(p)) ?? jpgCandidates[0] ?? null
+    img.rawPath = remaining.find(p => RAW_EXT_RE.test(p)) ?? null
+    if (!img.jpgPath) img.isHdr = false
+    thumbRevisions.value[img.baseName] = Date.now()
+    return true
   })
 
   rawImages.value = newRawImages
@@ -1007,12 +987,30 @@ function removeImages(paths: string[]) {
   selectedIndices.value.clear()
   selectedIndex.value = -1
 
-  paths.forEach(path => {
-    const baseName = path.split(/[/\\]/).pop()?.split('.').shift()
-    if (baseName) {
-      thumbnails.value.delete(baseName)
+  if (currentRemoved) {
+    appState.setCurrentImage(null)
+  }
+}
+
+/// 获取当前选中的前后相邻图片路径（供 ImageViewer 静默预加载）
+function getAdjacentImagePaths(format: 'jpg' | 'raw'): string[] {
+  const idx = selectedIndex.value
+  if (idx < 0) return []
+  const result: string[] = []
+  for (const step of [1, -1]) {
+    let probe = idx + step
+    while (probe >= 0 && probe < entries.value.length) {
+      const entry = entries.value[probe]
+      if (entry.kind === 'image') {
+        const preferred = format === 'jpg' ? entry.image.jpgPath : entry.image.rawPath
+        const p = preferred || entry.image.jpgPath || entry.image.rawPath
+        if (p) result.push(p)
+        break
+      }
+      probe += step
     }
-  })
+  }
+  return result
 }
 
 // Strip 模式：将纵向滚轮转换为横向滚动
@@ -1026,6 +1024,8 @@ defineExpose({
   navigateImage,
   requestDelete,
   selectedIndices,
+  selectedImages,
+  getAdjacentImagePaths,
   images,
   updateImageRating,
   removeImages,
@@ -1093,14 +1093,14 @@ defineExpose({
           <FolderThumbnail
             v-if="cell.kind === 'folder' && cell.folder"
             :folder="cell.folder"
-            :thumbnail="thumbnails.get(cell.key) || null"
+            :thumbnail-url="getFolderThumbUrl(cell.folder)"
             size="large"
             @dblclick="() => onImageDblClick(cell.globalIndex)"
           />
           <ImageThumbnail
             v-else-if="cell.image"
             :image="cell.image"
-            :thumbnail="thumbnails.get(cell.key) || null"
+            :thumbnail-url="getImageThumbUrl(cell.image)"
             :selected="selectedIndices.has(cell.globalIndex)"
             :data-index="cell.globalIndex"
             size="large"
@@ -1128,14 +1128,14 @@ defineExpose({
       <FolderThumbnail
         v-if="item.kind === 'folder' && item.folder"
         :folder="item.folder"
-        :thumbnail="thumbnails.get(item.key) || null"
+        :thumbnail-url="getFolderThumbUrl(item.folder)"
         size="normal"
         @dblclick="() => onImageDblClick(index)"
       />
       <ImageThumbnail
         v-else-if="item.image"
         :image="item.image"
-        :thumbnail="thumbnails.get(item.key) || null"
+        :thumbnail-url="getImageThumbUrl(item.image)"
         :selected="selectedIndices.has(index)"
         size="normal"
         :info-active="isInfoActive(item.image)"

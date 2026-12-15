@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { provide, ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { useAppState } from './stores/appState'
 import { useTheme } from './composables/useTheme'
+import type { ExifInfo } from './types/exif'
 import type { ImageGroup, SortField, SortOrder } from './types/image'
 import TitleBar from './components/layout/TitleBar.vue'
 import TopToolbar from './components/layout/TopToolbar.vue'
@@ -17,13 +18,16 @@ import ConfirmDialog from './components/common/ConfirmDialog.vue'
 import TaskProgressPopups from './components/common/TaskProgressPopups.vue'
 
 async function writeRating(image: ImageGroup, rating: number): Promise<boolean> {
-  const filePath = image.jpgPath || image.rawPath
-  if (!filePath) return false
+  const filePaths = image.allPaths?.length
+    ? image.allPaths
+    : [image.jpgPath, image.rawPath].filter((p): p is string => !!p)
+  if (filePaths.length === 0) return false
   try {
-    await invoke('write_rating', { filePath, rating })
-    // 写入成功后，重新读取 EXIF 并更新 image.exifInfo
-    const updatedExif = await invoke<import('./types/exif').ExifInfo>('read_exif', { filePath })
-    image.exifInfo = updatedExif
+    // 后端同步写入组内所有支持 EXIF 的文件，并直接回传更新后的主文件 ExifInfo
+    const updatedExif = await invoke<ExifInfo | null>('write_rating', { filePaths, rating })
+    if (updatedExif) {
+      image.exifInfo = updatedExif
+    }
     return true
   } catch (e) {
     console.error('Failed to write rating:', e)
@@ -32,7 +36,6 @@ async function writeRating(image: ImageGroup, rating: number): Promise<boolean> 
 }
 
 const appState = useAppState()
-provide('appState', appState)
 
 // 0.3.3：主题由顶栏按钮切换，这里保留唯一一份 useColorMode 实例，
 // 通过 props 把当前解析后的主题传给工具栏，避免多实例不同步。
@@ -42,6 +45,12 @@ const imageBrowserRef = ref<InstanceType<typeof ImageBrowser> | null>(null)
 
 const browserMode = computed(() => {
   return appState.state.viewMode === 'view' ? 'strip' : 'grid'
+})
+
+// 大图模式下预加载相邻两张图片，切图零等待
+const prefetchPaths = computed(() => {
+  if (appState.state.viewMode !== 'view' || !appState.state.currentImage) return []
+  return imageBrowserRef.value?.getAdjacentImagePaths(appState.state.currentFormat) ?? []
 })
 
 function onKeyDown(e: KeyboardEvent) {
@@ -58,7 +67,7 @@ function onKeyDown(e: KeyboardEvent) {
     imageBrowserRef.value?.navigateImage(1)
   }
 
-  if (e.key === 'Delete' && appState.state.currentImage) {
+  if (e.key === 'Delete' && (appState.state.currentImage || (imageBrowserRef.value?.selectedIndices.size ?? 0) > 0)) {
     e.preventDefault()
     handleDelete()
   }
@@ -159,12 +168,22 @@ async function openRootDirectory() {
 }
 
 function handleDelete() {
-  const image = appState.state.currentImage
-  if (!image) return
+  const selected = imageBrowserRef.value?.selectedImages() ?? []
+  const targets: ImageGroup[] = selected.length > 0
+    ? selected
+    : (appState.state.currentImage ? [appState.state.currentImage] : [])
+  if (targets.length === 0) return
 
-  const hasJpg = !!image.jpgPath
-  const hasRaw = !!image.rawPath
-  const hasBoth = hasJpg && hasRaw
+  const JPG_RE = /\.(jpg|jpeg|png)$/i
+  const RAW_RE = /\.(raf|tif|tiff|bmp|dng)$/i
+  const groupPaths = (img: ImageGroup) =>
+    img.allPaths?.length
+      ? img.allPaths
+      : [img.jpgPath, img.rawPath].filter((p): p is string => !!p)
+
+  const hasAnyJpg = targets.some(img => groupPaths(img).some(p => JPG_RE.test(p)))
+  const hasAnyRaw = targets.some(img => groupPaths(img).some(p => RAW_RE.test(p)))
+  const hasBoth = hasAnyJpg && hasAnyRaw
 
   const options: { label: string; value: string }[] = []
   if (hasBoth) {
@@ -175,17 +194,27 @@ function handleDelete() {
     options.push({ label: '确认删除', value: 'all' })
   }
 
+  const totalFiles = targets.reduce((sum, img) => sum + groupPaths(img).length, 0)
+  const message = targets.length === 1
+    ? `确定要删除 "${targets[0].baseName}" 吗？文件将被移动到回收站。`
+    : `确定要删除选中的 ${targets.length} 张照片（共 ${totalFiles} 个文件）吗？文件将被移动到回收站。`
+
   appState.showConfirmDialog(
     '删除确认',
-    `确定要删除 "${image.baseName}" 吗？文件将被移动到回收站。`,
+    message,
     options,
     async (value: string) => {
       const paths: string[] = []
-      if ((value === 'jpg' || value === 'all') && image.jpgPath) {
-        paths.push(image.jpgPath)
-      }
-      if ((value === 'raw' || value === 'all') && image.rawPath) {
-        paths.push(image.rawPath)
+      for (const img of targets) {
+        for (const p of groupPaths(img)) {
+          if (value === 'all') {
+            paths.push(p)
+          } else if (value === 'jpg' && JPG_RE.test(p)) {
+            paths.push(p)
+          } else if (value === 'raw' && RAW_RE.test(p)) {
+            paths.push(p)
+          }
+        }
       }
       if (paths.length > 0) {
         try {
@@ -234,11 +263,13 @@ onUnmounted(() => {
       <!-- 0.3.0：左侧目录树已移除，文件浏览器自身承担目录导航 -->
       <!-- 中列：通过动画切换布局 -->
       <div class="center-panel-container">
-        <!-- 图像查看区域：browse 模式下高度 0，view 模式下占满上方 -->
+        <!-- 图像查看区域：browse 模式下高度 0 且休眠不解码原图，view 模式下激活 -->
         <div :class="['viewer-area', appState.state.viewMode === 'view' && 'viewer-area--active']">
           <ImageViewer
             :image="appState.state.currentImage"
             :format="appState.state.currentFormat"
+            :active="appState.state.viewMode === 'view'"
+            :prefetch-paths="prefetchPaths"
           />
         </div>
 

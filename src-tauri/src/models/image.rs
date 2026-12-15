@@ -8,6 +8,8 @@ pub struct ImageGroup {
     pub base_name: String,
     pub jpg_path: Option<String>,
     pub raw_path: Option<String>,
+    /// 组内全部文件路径（避免同目录出现 .jpg + .png 或 .tif + .raf 时路径覆盖丢失）
+    pub all_paths: Vec<String>,
     pub file_count: u32,
     pub is_hdr: bool,
     pub modified_time: Option<String>,

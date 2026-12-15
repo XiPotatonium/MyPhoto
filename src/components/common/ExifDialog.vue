@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { FileEdit, Loader2, Compass, Navigation, Camera, Aperture, Clock, Gauge, Ruler, Calendar } from 'lucide-vue-next'
+import type { ExifWriteRequest } from '../../types/exif'
 import {
   Dialog,
   DialogContent,
@@ -17,18 +19,6 @@ import {
   FieldError,
 } from '../ui/field'
 
-export interface ExifWriteRequest {
-  datetime?: string | null
-  cameraModel?: string | null
-  lensModel?: string | null
-  focalLength?: number | null
-  shutterSpeed?: string | null
-  aperture?: number | null
-  iso?: number | null
-  gpsLatitude?: number | null
-  gpsLongitude?: number | null
-}
-
 defineProps<{
   visible: boolean
 }>()
@@ -42,6 +32,7 @@ const loading = ref(false)
 
 // Form fields
 const datetime = ref('')
+const cameraMake = ref('')
 const cameraModel = ref('')
 const lensModel = ref('')
 const focalLength = ref('')
@@ -104,7 +95,7 @@ const isValidDatetime = computed(() => {
 })
 
 const hasAnyField = computed(() => {
-  return [datetime, cameraModel, lensModel, focalLength, shutterSpeed, aperture, iso, latitude, longitude]
+  return [datetime, cameraMake, cameraModel, lensModel, focalLength, shutterSpeed, aperture, iso, latitude, longitude]
     .some(f => f.value.trim() !== '')
 })
 
@@ -129,6 +120,7 @@ function handleConfirm() {
 
   const fields: ExifWriteRequest = {
     datetime: dt || null,
+    cameraMake: cameraMake.value.trim() || null,
     cameraModel: cameraModel.value.trim() || null,
     lensModel: lensModel.value.trim() || null,
     focalLength: focalLength.value.trim() ? parseFloat(focalLength.value) : null,
@@ -147,8 +139,17 @@ function handleCancel() {
   emit('cancel')
 }
 
+async function openGpsLookup() {
+  try {
+    await openUrl('https://www.bchrt.com/tools/latitude-longitude-query/')
+  } catch (e) {
+    console.error('Failed to open GPS lookup URL:', e)
+  }
+}
+
 function reset() {
   datetime.value = ''
+  cameraMake.value = ''
   cameraModel.value = ''
   lensModel.value = ''
   focalLength.value = ''
@@ -203,6 +204,20 @@ defineExpose({ loading, reset })
           </FieldError>
         </Field>
 
+        <!-- 相机品牌 -->
+        <Field>
+          <FieldLabel class="flex items-center gap-1.5">
+            <Camera class="h-3.5 w-3.5 text-primary" />
+            相机品牌
+          </FieldLabel>
+          <Input
+            v-model="cameraMake"
+            type="text"
+            placeholder="例如: FUJIFILM"
+            :disabled="loading"
+          />
+        </Field>
+
         <!-- 相机型号 -->
         <Field>
           <FieldLabel class="flex items-center gap-1.5">
@@ -212,13 +227,13 @@ defineExpose({ loading, reset })
           <Input
             v-model="cameraModel"
             type="text"
-            placeholder="例如: FUJIFILM X-T5"
+            placeholder="例如: X-T5"
             :disabled="loading"
           />
         </Field>
 
-        <!-- 镜头型号（跨两列） -->
-        <Field class="col-span-2">
+        <!-- 镜头型号 -->
+        <Field>
           <FieldLabel class="flex items-center gap-1.5">
             <Ruler class="h-3.5 w-3.5 text-primary" />
             镜头型号
@@ -306,12 +321,11 @@ defineExpose({ loading, reset })
         <!-- 分隔线 -->
         <div class="col-span-2 border-t border-border pt-1 flex items-center justify-between">
           <p class="text-xs text-muted-foreground font-medium">GPS 坐标（可选）</p>
-          <a
-            href="https://www.bchrt.com/tools/latitude-longitude-query/"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="text-xs text-blue-500 hover:text-blue-600 hover:underline"
-          >从这里查找 GPS 坐标</a>
+          <button
+            type="button"
+            class="text-xs text-blue-500 hover:text-blue-600 hover:underline bg-transparent border-0 p-0 cursor-pointer"
+            @click="openGpsLookup"
+          >从这里查找 GPS 坐标</button>
         </div>
 
         <!-- 纬度 -->

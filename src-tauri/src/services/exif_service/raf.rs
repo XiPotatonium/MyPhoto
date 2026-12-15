@@ -19,40 +19,32 @@ pub fn read_exif_raf(file_path: &Path) -> Result<ExifInfo, crate::error::AppErro
         return Ok(info);
     }
 
-    // 回退：整段读取内嵌 JPEG
-    use crate::services::raw_decoders::raf_decoder::RafDecoder;
-
-    let decoder = RafDecoder::new(file_path)
+    // 回退：单句柄提取完整内嵌 JPEG
+    let jpeg_data = crate::services::raw_decoders::raf_decoder::extract_embedded_jpeg(file_path)
         .map_err(|e| crate::error::AppError::General(format!("Failed to decode RAF: {}", e)))?;
 
-    let mut cursor = std::io::Cursor::new(&decoder.jpeg.data);
+    let mut cursor = std::io::Cursor::new(&jpeg_data);
     let exif_data = exif::Reader::new()
         .read_from_container(&mut cursor)
         .map_err(|e| crate::error::AppError::Exif(e.to_string()))?;
     common::parse_exif_data(&exif_data)
 }
 
-/// 轻量前缀路径：解析头部拿到内嵌 JPEG 位置，仅读前缀解析 EXIF 与尺寸。
-/// 任一步失败返回 None，交由调用方回退整段读取。
+/// 轻量前缀路径：单句柄解析头部并仅读内嵌 JPEG 前缀，同时解析 EXIF 与尺寸。
 fn read_exif_raf_prefix(file_path: &Path) -> Option<ExifInfo> {
-    use crate::services::raw_decoders::raf_decoder::{JpegData, RafHeader};
-
-    let header = RafHeader::parse(file_path).ok()?;
-    let jpeg = JpegData::extract_prefix(
+    let jpeg_data = crate::services::raw_decoders::raf_decoder::extract_embedded_jpeg_prefix(
         file_path,
-        header.offset_jpg_offset,
-        header.offset_jpg_length,
         RAF_PREFIX_LEN,
     )
     .ok()?;
 
-    let mut cursor = std::io::Cursor::new(&jpeg.data);
+    let mut cursor = std::io::Cursor::new(&jpeg_data);
     let exif_data = exif::Reader::new().read_from_container(&mut cursor).ok()?;
     let mut info = common::parse_exif_data(&exif_data).ok()?;
 
     // 从同一前缀补全像素尺寸，避免 mod.rs 二次读取
     if info.image_width.is_none() || info.image_height.is_none() {
-        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&jpeg.data))
+        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&jpeg_data))
             .with_guessed_format()
         {
             if let Ok((w, h)) = reader.into_dimensions() {
@@ -313,7 +305,7 @@ mod tests {
 
     #[test]
     fn test_raf_structure_preserved() {
-        use crate::services::raw_decoders::raf_decoder::RafDecoder;
+        use crate::services::raw_decoders::raf_decoder;
 
         let path = copy_test_file("sample.RAF", "structure");
         let req = ExifWriteRequest {
@@ -329,9 +321,10 @@ mod tests {
             "RAF magic should be preserved after write"
         );
 
-        let decoder = RafDecoder::new(&path).expect("RafDecoder should parse modified RAF");
-        assert!(decoder.get_jpeg_size() > 0, "JPEG data should still be present");
-        assert!(decoder.get_cfa_record_count() > 0, "CFA records should still be present");
+        let jpeg = raf_decoder::extract_embedded_jpeg(&path).expect("should extract embedded JPEG");
+        assert!(!jpeg.is_empty(), "JPEG data should still be present");
+        let cfa_count = raf_decoder::read_cfa_record_count(&path).expect("should read CFA count");
+        assert!(cfa_count > 0, "CFA records should still be present");
     }
 
     #[test]

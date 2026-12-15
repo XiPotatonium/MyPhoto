@@ -1,15 +1,22 @@
 <script setup lang="ts">
 import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
 import { ImageOff, Loader2, ZoomIn, ZoomOut } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
 import type { ImageGroup } from '../../types/image'
+import { buildPhotoUrl } from '../../utils/mediaUrl'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   image: ImageGroup | null
   format: 'jpg' | 'raw'
-}>()
+  /** 仅在 view 模式下激活加载，避免 browse 模式单击缩略图时白白解码几十 MB 原图 */
+  active?: boolean
+  /** 相邻图片路径，用于切图后静默预加载前后两张 */
+  prefetchPaths?: string[]
+}>(), {
+  active: true,
+  prefetchPaths: () => [],
+})
 
 const viewportRef = ref<HTMLDivElement>()
 const imgRef = ref<HTMLImageElement>()
@@ -27,11 +34,13 @@ const viewportHeight = ref(0)
 // 相对于原始像素的缩放比例（1.0 = 1:1 原始像素）
 const pixelScale = ref(1)
 const MAX_PIXEL_SCALE = 2
-const ZOOM_STEP = 0.1
+const ZOOM_STEP = 0.15
 
 const translateX = ref(0)
 const translateY = ref(0)
 const isDragging = ref(false)
+const isWheelZooming = ref(false)
+let wheelZoomTimer: number | null = null
 const dragStartX = ref(0)
 const dragStartY = ref(0)
 const dragStartTranslateX = ref(0)
@@ -39,7 +48,6 @@ const dragStartTranslateY = ref(0)
 
 // 适应窗口的缩放比例
 const fitScale = computed(() => {
-  // 图片或视口任一尺寸为 0（未加载完成 / 容器尚未展开）时返回 1，避免算出 0 或 NaN
   if (
     naturalWidth.value === 0 || naturalHeight.value === 0 ||
     viewportWidth.value === 0 || viewportHeight.value === 0
@@ -52,15 +60,15 @@ const fitScale = computed(() => {
 const minPixelScale = computed(() => fitScale.value)
 
 const scalePercent = computed(() => Math.round(pixelScale.value * 100) + '%')
-const canZoomIn = computed(() => pixelScale.value < MAX_PIXEL_SCALE)
-const canZoomOut = computed(() => pixelScale.value > minPixelScale.value)
+const canZoomIn = computed(() => pixelScale.value < MAX_PIXEL_SCALE - 0.001)
+const canZoomOut = computed(() => pixelScale.value > minPixelScale.value + 0.001)
 
-// 是否可以拖拽：图片实际尺寸超过视口时才可拖拽
+// 是否可以拖拽：图片缩放后实际尺寸超过视口时才可拖拽
 const isPanEnabled = computed(() => {
   if (naturalWidth.value === 0 || viewportWidth.value === 0) return false
   const imgW = naturalWidth.value * pixelScale.value
   const imgH = naturalHeight.value * pixelScale.value
-  return imgW > viewportWidth.value || imgH > viewportHeight.value
+  return imgW > viewportWidth.value + 1 || imgH > viewportHeight.value + 1
 })
 
 const isZoomed = computed(() => Math.abs(pixelScale.value - fitScale.value) > 0.001)
@@ -72,14 +80,11 @@ function updateViewportSize() {
   }
 }
 
-// 兜底：正常流程下固有尺寸已在 loadImage 中通过预解码取得，
-// 仅当预解码失败（naturalWidth 仍为 0）时才在 load 事件后重新计算适应窗口
 function onImageLoad() {
   if (imgRef.value && naturalWidth.value === 0) {
     naturalWidth.value = imgRef.value.naturalWidth
     naturalHeight.value = imgRef.value.naturalHeight
     updateViewportSize()
-    // 初始状态：适应窗口
     pixelScale.value = fitScale.value
     translateX.value = 0
     translateY.value = 0
@@ -87,29 +92,57 @@ function onImageLoad() {
 }
 
 function resetTransform() {
-  // 恢复至初始状态：适应窗口
   pixelScale.value = fitScale.value
   translateX.value = 0
   translateY.value = 0
 }
 
+function applyZoom(newScale: number, anchorX = 0, anchorY = 0) {
+  const clamped = Math.min(Math.max(newScale, minPixelScale.value), MAX_PIXEL_SCALE)
+  const oldScale = pixelScale.value
+  if (Math.abs(clamped - oldScale) < 1e-5) return
+
+  if (clamped <= minPixelScale.value + 0.001) {
+    pixelScale.value = minPixelScale.value
+    translateX.value = 0
+    translateY.value = 0
+    return
+  }
+
+  const ratio = clamped / oldScale
+  translateX.value = anchorX - (anchorX - translateX.value) * ratio
+  translateY.value = anchorY - (anchorY - translateY.value) * ratio
+  pixelScale.value = clamped
+}
+
 function zoomIn() {
   if (!canZoomIn.value) return
-  pixelScale.value = Math.min(pixelScale.value + ZOOM_STEP, MAX_PIXEL_SCALE)
+  applyZoom(pixelScale.value * (1 + ZOOM_STEP))
 }
 
 function zoomOut() {
   if (!canZoomOut.value) return
-  pixelScale.value = Math.max(pixelScale.value - ZOOM_STEP, minPixelScale.value)
+  applyZoom(pixelScale.value / (1 + ZOOM_STEP))
 }
 
 function onWheel(e: WheelEvent) {
   e.preventDefault()
-  const delta = e.deltaY > 0 ? -ZOOM_STEP : ZOOM_STEP
-  pixelScale.value = Math.min(
-    Math.max(pixelScale.value + delta, minPixelScale.value),
-    MAX_PIXEL_SCALE
-  )
+  if (!viewportRef.value || naturalWidth.value === 0) return
+
+  // 以鼠标光标为中心缩放
+  const rect = viewportRef.value.getBoundingClientRect()
+  const anchorX = e.clientX - rect.left - rect.width / 2
+  const anchorY = e.clientY - rect.top - rect.height / 2
+
+  isWheelZooming.value = true
+  if (wheelZoomTimer !== null) window.clearTimeout(wheelZoomTimer)
+  wheelZoomTimer = window.setTimeout(() => {
+    isWheelZooming.value = false
+    wheelZoomTimer = null
+  }, 120)
+
+  const factor = e.deltaY > 0 ? 1 / (1 + ZOOM_STEP) : 1 + ZOOM_STEP
+  applyZoom(pixelScale.value * factor, anchorX, anchorY)
 }
 
 function onMouseDown(e: MouseEvent) {
@@ -123,10 +156,8 @@ function onMouseDown(e: MouseEvent) {
 
 function onMouseMove(e: MouseEvent) {
   if (!isDragging.value) return
-  const dx = e.clientX - dragStartX.value
-  const dy = e.clientY - dragStartY.value
-  translateX.value = dragStartTranslateX.value + dx
-  translateY.value = dragStartTranslateY.value + dy
+  translateX.value = dragStartTranslateX.value + (e.clientX - dragStartX.value)
+  translateY.value = dragStartTranslateY.value + (e.clientY - dragStartY.value)
 }
 
 function onMouseUp() {
@@ -143,9 +174,6 @@ onMounted(() => {
   if (viewportRef.value) {
     updateViewportSize()
     resizeObserver = new ResizeObserver(() => {
-      // 视口尺寸变化前若处于适应窗口状态（未手动缩放），变化后保持适应窗口。
-      // 这也修复了图片在容器高度为 0（browse 模式 / 展开动画中）时加载完成，
-      // 导致初始缩放计算错误且无法自愈的问题
       const wasFitted = !isZoomed.value
       updateViewportSize()
       if (wasFitted) resetTransform()
@@ -155,33 +183,31 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (resizeObserver) {
-    resizeObserver.disconnect()
-  }
-  setImageUrl(null)
+  resizeObserver?.disconnect()
+  if (wheelZoomTimer !== null) window.clearTimeout(wheelZoomTimer)
+  imageUrl.value = null
 })
 
-// 替换 Blob URL 并释放旧 URL，避免内存泄漏
-function setImageUrl(url: string | null) {
-  if (imageUrl.value) {
-    URL.revokeObjectURL(imageUrl.value)
-  }
-  imageUrl.value = url
-}
-
-function mimeFromPath(path: string): string {
-  return path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
-}
-
-// 以二进制 IPC 获取图片字节（JPEG/PNG 为原始文件字节，保留 HDR gain map）并生成 Blob URL
-async function fetchImageUrl(filePath: string): Promise<string> {
-  const buffer = await invoke<ArrayBuffer>('read_image_file', { filePath })
-  const blob = new Blob([buffer], { type: mimeFromPath(filePath) })
-  return URL.createObjectURL(blob)
-}
-
-// 递增的加载序号，快速切图时用于丢弃过期的加载结果
 let loadSeq = 0
+// 保持相邻图预解码引用，防止被 GC 过早回收
+let prefetchedImages: HTMLImageElement[] = []
+
+function triggerPrefetch() {
+  for (const prev of prefetchedImages) {
+    prev.src = ''
+  }
+  if (!props.active || !props.prefetchPaths.length) {
+    prefetchedImages = []
+    return
+  }
+  prefetchedImages = props.prefetchPaths.slice(0, 2).map((path) => {
+    const img = new Image()
+    img.decoding = 'async'
+    const url = buildPhotoUrl(path)
+    if (url) img.src = url
+    return img
+  })
+}
 
 function resetImageState() {
   naturalWidth.value = 0
@@ -193,8 +219,14 @@ function resetImageState() {
 
 async function loadImage() {
   const seq = ++loadSeq
+
+  if (!props.active) {
+    loading.value = false
+    return
+  }
+
   if (!props.image) {
-    setImageUrl(null)
+    imageUrl.value = null
     resetImageState()
     return
   }
@@ -202,46 +234,53 @@ async function loadImage() {
   const preferred = props.format === 'jpg' ? props.image.jpgPath : props.image.rawPath
   const filePath = preferred || props.image.jpgPath || props.image.rawPath
   if (!filePath) {
-    setImageUrl(null)
+    imageUrl.value = null
     resetImageState()
     return
   }
+
+  const url = buildPhotoUrl(filePath, props.image.modifiedTime)
+  if (!url) {
+    imageUrl.value = null
+    resetImageState()
+    return
+  }
+
   loading.value = true
   try {
-    const url = await fetchImageUrl(filePath)
-    // 预解码：在挂载 <img> 前取得固有尺寸并算好 fitScale，
-    // 避免首帧以 100% 比例闪现，同时消除挂载时的解码卡顿
+    // 预解码：直接通过 photo:// 二进制协议加载，零 ArrayBuffer/Blob 拷贝
     const probe = new Image()
     probe.src = url
     try {
       await probe.decode()
     } catch {
-      // 预解码失败时不中断，交由 <img> 的 load 事件兜底计算
+      // 预解码失败时交由 <img> load 事件兜底
     }
-    if (seq !== loadSeq) {
-      // 期间已发起新的加载，丢弃本次结果
-      URL.revokeObjectURL(url)
-      return
-    }
+    if (seq !== loadSeq) return
+
     naturalWidth.value = probe.naturalWidth
     naturalHeight.value = probe.naturalHeight
     updateViewportSize()
-    // 初始状态：适应窗口
     pixelScale.value = fitScale.value
     translateX.value = 0
     translateY.value = 0
-    setImageUrl(url)
+    imageUrl.value = url
+    triggerPrefetch()
   } catch (e) {
     if (seq !== loadSeq) return
     console.error('Failed to load image:', e)
-    setImageUrl(null)
+    imageUrl.value = null
     resetImageState()
   } finally {
     if (seq === loadSeq) loading.value = false
   }
 }
 
-watch(() => [props.image, props.format], loadImage, { immediate: true })
+watch(
+  () => [props.active, props.image?.baseName, props.image?.jpgPath, props.image?.rawPath, props.image?.modifiedTime, props.format],
+  loadImage,
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -308,13 +347,13 @@ watch(() => [props.image, props.format], loadImage, { immediate: true })
           class="viewer-img"
           draggable="false"
           :style="{
-            width: naturalWidth > 0 ? `${naturalWidth * pixelScale}px` : 'auto',
-            aspectRatio: naturalWidth > 0 && naturalHeight > 0 ? `${naturalWidth} / ${naturalHeight}` : 'auto',
+            width: naturalWidth > 0 ? `${naturalWidth}px` : 'auto',
+            height: naturalHeight > 0 ? `${naturalHeight}px` : 'auto',
             maxWidth: 'none',
             maxHeight: 'none',
-            transform: `translate(${translateX}px, ${translateY}px)`,
-            transition: isDragging ? 'none' : 'transform 150ms ease-out',
-            cursor: isPanEnabled ? (isDragging ? 'grabbing' : 'grab') : 'default'
+            transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${pixelScale})`,
+            transition: isDragging || isWheelZooming ? 'none' : 'transform 150ms ease-out',
+            cursor: isPanEnabled ? (isDragging ? 'grabbing' : 'grab') : 'default',
           }"
           @load="onImageLoad"
         />

@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { FolderClosed } from 'lucide-vue-next'
 import type { FolderItem } from '../../types/folder'
 import { cn } from '../../lib/utils'
 
 const props = defineProps<{
   folder: FolderItem
-  thumbnail: string | null
+  thumbnailUrl: string | null
   size?: 'normal' | 'large'
 }>()
 
@@ -17,9 +17,10 @@ const emit = defineEmits<{
   dblclick: [e: MouseEvent]
 }>()
 
-const coverUrl = computed(() =>
-  props.thumbnail ? `data:image/jpeg;base64,${props.thumbnail}` : null,
-)
+const imgError = ref(false)
+watch(() => props.thumbnailUrl, () => {
+  imgError.value = false
+})
 
 const title = computed(() => `${props.folder.name} · ${props.folder.photoCount} 张照片`)
 </script>
@@ -34,7 +35,15 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
   >
     <div class="folder-card">
       <!-- 封面完整铺满圆角卡片；文件夹身份交给左上角徽标，不再用色块伪造 tab -->
-      <img v-if="coverUrl" :src="coverUrl" class="folder-photo" draggable="false" />
+      <img
+        v-if="thumbnailUrl && !imgError"
+        :src="thumbnailUrl"
+        class="folder-photo"
+        loading="lazy"
+        decoding="async"
+        draggable="false"
+        @error="imgError = true"
+      />
       <div v-else class="folder-empty">
         <FolderClosed class="folder-empty-icon" aria-hidden="true" />
       </div>

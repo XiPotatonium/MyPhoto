@@ -7,8 +7,9 @@ use super::common::{self, TiffByteOrder, TiffIfdEntry};
 
 // ── TIFF IFD Tag Constants ────────────────────────────────────────────────────
 
-const TAG_DATETIME: u16 = 306;
+const TAG_MAKE: u16 = 271;
 const TAG_MODEL: u16 = 272;
+const TAG_DATETIME: u16 = 306;
 const TAG_EXIF_IFD_POINTER: u16 = 34665;
 const TAG_GPS_IFD_POINTER: u16 = 34853;
 const TAG_RATING: u16 = 0x4746;
@@ -102,14 +103,21 @@ pub fn write_exif_fields_tiff(
 
     if let Some(ref dt) = req.datetime {
         let dt_bytes = format!("{}\0", dt);
-        let offset = append_data(&mut data, dt_bytes.as_bytes());
+        let offset = append_data(&mut data, dt_bytes.as_bytes())?;
         set_or_add_entry(&mut ifd0_entries, TAG_DATETIME, TYPE_ASCII, dt_bytes.len() as u32, offset, bo);
+        ifd0_modified = true;
+    }
+
+    if let Some(ref make) = req.camera_make {
+        let make_bytes = format!("{}\0", make);
+        let offset = append_data(&mut data, make_bytes.as_bytes())?;
+        set_or_add_entry(&mut ifd0_entries, TAG_MAKE, TYPE_ASCII, make_bytes.len() as u32, offset, bo);
         ifd0_modified = true;
     }
 
     if let Some(ref model) = req.camera_model {
         let model_bytes = format!("{}\0", model);
-        let offset = append_data(&mut data, model_bytes.as_bytes());
+        let offset = append_data(&mut data, model_bytes.as_bytes())?;
         set_or_add_entry(&mut ifd0_entries, TAG_MODEL, TYPE_ASCII, model_bytes.len() as u32, offset, bo);
         ifd0_modified = true;
     }
@@ -131,7 +139,7 @@ pub fn write_exif_fields_tiff(
 
     if let Some(ref dt) = req.datetime {
         let dt_bytes = format!("{}\0", dt);
-        let offset = append_data(&mut data, dt_bytes.as_bytes());
+        let offset = append_data(&mut data, dt_bytes.as_bytes())?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_DATETIME_ORIGINAL, TYPE_ASCII, dt_bytes.len() as u32, offset, bo);
         exif_ifd_modified = true;
     }
@@ -142,14 +150,14 @@ pub fn write_exif_fields_tiff(
                 "Invalid shutter speed format: '{}'. Use '1/500' or '2'.", ss
             ))
         })?;
-        let offset = append_rational(&mut data, num, denom, bo);
+        let offset = append_rational(&mut data, num, denom, bo)?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_EXPOSURE_TIME, TYPE_RATIONAL, 1, offset, bo);
         exif_ifd_modified = true;
     }
 
     if let Some(ap) = req.aperture {
         let num = (ap * 100.0).round() as u32;
-        let offset = append_rational(&mut data, num, 100, bo);
+        let offset = append_rational(&mut data, num, 100, bo)?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_FNUMBER, TYPE_RATIONAL, 1, offset, bo);
         exif_ifd_modified = true;
     }
@@ -162,14 +170,14 @@ pub fn write_exif_fields_tiff(
 
     if let Some(fl) = req.focal_length {
         let num = (fl * 1000.0).round() as u32;
-        let offset = append_rational(&mut data, num, 1000, bo);
+        let offset = append_rational(&mut data, num, 1000, bo)?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_FOCAL_LENGTH, TYPE_RATIONAL, 1, offset, bo);
         exif_ifd_modified = true;
     }
 
     if let Some(ref lens) = req.lens_model {
         let lens_bytes = format!("{}\0", lens);
-        let offset = append_data(&mut data, lens_bytes.as_bytes());
+        let offset = append_data(&mut data, lens_bytes.as_bytes())?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_LENS_MODEL, TYPE_ASCII, lens_bytes.len() as u32, offset, bo);
         exif_ifd_modified = true;
     }
@@ -187,7 +195,7 @@ pub fn write_exif_fields_tiff(
         set_or_add_entry(&mut gps_ifd_entries, TAG_GPS_LATITUDE_REF, TYPE_ASCII, 2, lat_ref_val, bo);
 
         // Latitude (3 RATIONALs = 24 bytes)
-        let lat_offset = append_gps_dms(&mut data, lat.abs(), bo);
+        let lat_offset = append_gps_dms(&mut data, lat.abs(), bo)?;
         set_or_add_entry(&mut gps_ifd_entries, TAG_GPS_LATITUDE, TYPE_RATIONAL, 3, lat_offset, bo);
 
         // Longitude reference
@@ -196,7 +204,7 @@ pub fn write_exif_fields_tiff(
         set_or_add_entry(&mut gps_ifd_entries, TAG_GPS_LONGITUDE_REF, TYPE_ASCII, 2, lon_ref_val, bo);
 
         // Longitude (3 RATIONALs = 24 bytes)
-        let lon_offset = append_gps_dms(&mut data, lon.abs(), bo);
+        let lon_offset = append_gps_dms(&mut data, lon.abs(), bo)?;
         set_or_add_entry(&mut gps_ifd_entries, TAG_GPS_LONGITUDE, TYPE_RATIONAL, 3, lon_offset, bo);
 
         gps_ifd_modified = true;
@@ -206,9 +214,10 @@ pub fn write_exif_fields_tiff(
 
     // Write Exif sub-IFD if modified
     if exif_ifd_modified {
+        align_even(&mut data);
         exif_ifd_entries.sort_by_key(|e| e.tag);
         let exif_ifd_bytes = common::serialize_ifd(&exif_ifd_entries, 0, bo);
-        let new_exif_ifd_offset = data.len() as u32;
+        let new_exif_ifd_offset = checked_u32_offset(data.len())?;
         data.extend_from_slice(&exif_ifd_bytes);
 
         // Update or add Exif IFD pointer in IFD0
@@ -218,9 +227,10 @@ pub fn write_exif_fields_tiff(
 
     // Write GPS IFD if modified
     if gps_ifd_modified {
+        align_even(&mut data);
         gps_ifd_entries.sort_by_key(|e| e.tag);
         let gps_ifd_bytes = common::serialize_ifd(&gps_ifd_entries, 0, bo);
-        let new_gps_ifd_offset = data.len() as u32;
+        let new_gps_ifd_offset = checked_u32_offset(data.len())?;
         data.extend_from_slice(&gps_ifd_bytes);
 
         // Update or add GPS IFD pointer in IFD0
@@ -230,9 +240,10 @@ pub fn write_exif_fields_tiff(
 
     // Rebuild IFD0 if modified
     if ifd0_modified {
+        align_even(&mut data);
         ifd0_entries.sort_by_key(|e| e.tag);
         let ifd0_bytes = common::serialize_ifd(&ifd0_entries, ifd0_next, bo);
-        let new_ifd0_offset = data.len() as u32;
+        let new_ifd0_offset = checked_u32_offset(data.len())?;
         data.extend_from_slice(&ifd0_bytes);
 
         // Update IFD0 offset in TIFF header
@@ -268,30 +279,57 @@ fn set_or_add_entry(
     }
 }
 
-/// Append raw data to the file buffer and return the offset where it was written.
-fn append_data(data: &mut Vec<u8>, bytes: &[u8]) -> u32 {
-    let offset = data.len() as u32;
+/// TIFF 6.0 规范要求偏移位于 2 字节偶边界
+#[inline]
+fn align_even(data: &mut Vec<u8>) {
+    if data.len() % 2 != 0 {
+        data.push(0);
+    }
+}
+
+#[inline]
+fn checked_u32_offset(len: usize) -> Result<u32, crate::error::AppError> {
+    u32::try_from(len).map_err(|_| {
+        crate::error::AppError::General("TIFF file exceeds 4GB classic TIFF offset limit".to_string())
+    })
+}
+
+/// Append raw data to the file buffer (word-aligned) and return the offset where it was written.
+fn append_data(data: &mut Vec<u8>, bytes: &[u8]) -> Result<u32, crate::error::AppError> {
+    align_even(data);
+    let offset = checked_u32_offset(data.len())?;
     data.extend_from_slice(bytes);
-    offset
+    Ok(offset)
 }
 
 /// Append a single RATIONAL value (num/denom) and return the offset.
-fn append_rational(data: &mut Vec<u8>, num: u32, denom: u32, bo: TiffByteOrder) -> u32 {
-    let offset = data.len() as u32;
+fn append_rational(
+    data: &mut Vec<u8>,
+    num: u32,
+    denom: u32,
+    bo: TiffByteOrder,
+) -> Result<u32, crate::error::AppError> {
+    align_even(data);
+    let offset = checked_u32_offset(data.len())?;
     common::push_u32(data, num, bo);
     common::push_u32(data, denom, bo);
-    offset
+    Ok(offset)
 }
 
 /// Append 3 RATIONAL values for GPS DMS and return the offset.
-fn append_gps_dms(data: &mut Vec<u8>, decimal_degrees: f64, bo: TiffByteOrder) -> u32 {
+fn append_gps_dms(
+    data: &mut Vec<u8>,
+    decimal_degrees: f64,
+    bo: TiffByteOrder,
+) -> Result<u32, crate::error::AppError> {
     let degrees = decimal_degrees.floor();
     let minutes_full = (decimal_degrees - degrees) * 60.0;
     let minutes = minutes_full.floor();
     let seconds = (minutes_full - minutes) * 60.0;
     let sec_numerator = (seconds * 1_000_000.0).round() as u32;
 
-    let offset = data.len() as u32;
+    align_even(data);
+    let offset = checked_u32_offset(data.len())?;
     // Degrees
     common::push_u32(data, degrees as u32, bo);
     common::push_u32(data, 1, bo);
@@ -301,7 +339,7 @@ fn append_gps_dms(data: &mut Vec<u8>, decimal_degrees: f64, bo: TiffByteOrder) -
     // Seconds
     common::push_u32(data, sec_numerator, bo);
     common::push_u32(data, 1_000_000, bo);
-    offset
+    Ok(offset)
 }
 
 /// Encode a SHORT value for inline storage in value_offset field.
@@ -403,13 +441,15 @@ mod tests {
     }
 
     #[test]
-    fn test_write_and_read_camera_model_tiff() {
+    fn test_write_and_read_camera_make_and_model_tiff() {
         let path = copy_test_file("000226830002.tif", "cam_model");
         let req = ExifWriteRequest {
+            camera_make: Some("FUJIFILM".to_string()),
             camera_model: Some("TIFF Test Camera".to_string()),
             ..Default::default()
         };
         let info = write_and_readback_tiff(&path, &req);
+        assert_eq!(info.camera_make.as_deref(), Some("FUJIFILM"));
         assert_eq!(info.camera_model.as_deref(), Some("TIFF Test Camera"));
     }
 

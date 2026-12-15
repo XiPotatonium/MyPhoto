@@ -56,7 +56,7 @@ fn exif_temp_path(file_path: &Path) -> std::path::PathBuf {
 /// to correctly handle multi-byte characters.
 fn field_to_string(field: &exif::Field) -> Option<String> {
     match &field.value {
-        exif::Value::Ascii(ref vec) => {
+        exif::Value::Ascii(vec) => {
             for s in vec {
                 let decoded = String::from_utf8_lossy(s).trim().to_string();
                 if !decoded.is_empty() {
@@ -201,7 +201,7 @@ pub(super) fn parse_exif_data(exif_data: &exif::Exif) -> Result<ExifInfo, crate:
 
 /// Convert GPS rational value to decimal degrees.
 pub(super) fn parse_gps_rational(value: &exif::Value) -> Option<f64> {
-    if let exif::Value::Rational(ref v) = value {
+    if let exif::Value::Rational(v) = value {
         if v.len() >= 3 {
             let degrees = v[0].to_f64();
             let minutes = v[1].to_f64();
@@ -215,7 +215,7 @@ pub(super) fn parse_gps_rational(value: &exif::Value) -> Option<f64> {
 /// Parse ASCII EXIF value and return the first non-empty string.
 #[allow(dead_code)]
 pub(super) fn parse_ascii_field(value: &exif::Value) -> Option<String> {
-    if let exif::Value::Ascii(ref vec) = value {
+    if let exif::Value::Ascii(vec) = value {
         for s in vec {
             let trimmed = String::from_utf8_lossy(s).trim().to_string();
             if !trimmed.is_empty() {
@@ -449,12 +449,23 @@ pub(super) fn build_merged_exif_bytes(
 }
 
 /// Replace or insert the APP1 EXIF segment in JPEG data, returning new JPEG bytes.
+///
+/// 安全保证：
+/// 1. 遇到 SOS (0xDA) / EOI (0xD9) 立即停止段扫描，原样拷贝熵编码数据与尾部附加图，
+///    避免压缩数据中出现 0xFF 被误解析而损坏文件；
+/// 2. 保留原本在最前面的 JFIF APP0 段位置；
+/// 3. 若主图包含 Ultra HDR / MPF (APP2 "MPF\0") 段，根据主图长度变化与 MPF 位置位移，
+///    自动修正 MP Entry 的主图大小与附加图相对偏移，避免写 EXIF 破坏 HDR Gain Map。
 pub(super) fn build_jpeg_with_exif(
     original_jpeg: &[u8],
     exif_data: &[u8],
 ) -> Result<Vec<u8>, crate::error::AppError> {
     const SOI: [u8; 2] = [0xFF, 0xD8];
+    const APP0: u8 = 0xE0;
     const APP1: u8 = 0xE1;
+    const APP2: u8 = 0xE2;
+    const SOS: u8 = 0xDA;
+    const EOI: u8 = 0xD9;
     const EXIF_HEADER: [u8; 6] = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
 
     if original_jpeg.len() < 2 || original_jpeg[0..2] != SOI {
@@ -463,10 +474,6 @@ pub(super) fn build_jpeg_with_exif(
         ));
     }
 
-    let mut output = Vec::new();
-    output.extend_from_slice(&SOI);
-
-    // Build the new APP1 EXIF segment
     let exif_segment_size = 2 + 6 + exif_data.len(); // size field (2) + "Exif\0\0" (6) + data
     if exif_segment_size > 0xFFFF {
         return Err(crate::error::AppError::General(
@@ -474,65 +481,350 @@ pub(super) fn build_jpeg_with_exif(
         ));
     }
 
-    output.push(0xFF);
-    output.push(APP1);
-    output.extend_from_slice(&(exif_segment_size as u16).to_be_bytes());
-    output.extend_from_slice(&EXIF_HEADER);
-    output.extend_from_slice(exif_data);
+    // 1. 解析主图 SOS 之前的全部头部段（保留原始字节切片位置）
+    struct SegmentSpan {
+        marker: u8,
+        /// 从 0xFF 起始到段末尾的完整范围
+        start: usize,
+        end: usize,
+        is_exif: bool,
+        is_mpf: bool,
+    }
 
-    // Parse the rest of the original JPEG, skipping existing EXIF APP1 segment
-    let mut pos = 2; // Skip SOI
+    let mut segments: Vec<SegmentSpan> = Vec::new();
+    let mut pos = 2; // 跳过 SOI
 
     while pos + 1 < original_jpeg.len() {
         if original_jpeg[pos] != 0xFF {
             break;
         }
-
-        let marker = original_jpeg[pos + 1];
-        pos += 2;
-
-        // Skip existing APP1 EXIF segment
-        if marker == APP1 && pos + 2 <= original_jpeg.len() {
-            let seg_size =
-                u16::from_be_bytes([original_jpeg[pos], original_jpeg[pos + 1]]) as usize;
-
-            if pos + seg_size <= original_jpeg.len()
-                && seg_size >= 8
-                && original_jpeg[pos + 2..pos + 8] == EXIF_HEADER
-            {
-                pos += seg_size;
-                continue;
-            }
+        let seg_start = pos;
+        // 跳过连续 0xFF 填充字节
+        while pos < original_jpeg.len() && original_jpeg[pos] == 0xFF {
+            pos += 1;
         }
-
-        // Copy other segments as-is
-        if marker == 0xD8 || marker == 0xD9 {
-            output.push(0xFF);
-            output.push(marker);
-        } else if (0xD0..=0xD7).contains(&marker) {
-            output.push(0xFF);
-            output.push(marker);
-        } else if pos + 2 <= original_jpeg.len() {
-            let seg_size =
-                u16::from_be_bytes([original_jpeg[pos], original_jpeg[pos + 1]]) as usize;
-            if pos + seg_size <= original_jpeg.len() {
-                output.push(0xFF);
-                output.push(marker);
-                output.extend_from_slice(&original_jpeg[pos..pos + seg_size]);
-                pos += seg_size;
-            } else {
-                break;
-            }
-        } else {
+        if pos >= original_jpeg.len() {
+            pos = seg_start;
             break;
         }
+        let marker = original_jpeg[pos];
+        pos += 1;
+
+        // SOS 或 EOI：头部段结束，剩余部分（扫描数据 + 可能存在的 Ultra HDR 第二张 JPEG）整块原样拷贝
+        if marker == SOS || marker == EOI {
+            pos = seg_start;
+            break;
+        }
+
+        // 无负载标记（RST0..7, SOI, TEM）
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            segments.push(SegmentSpan {
+                marker,
+                start: seg_start,
+                end: pos,
+                is_exif: false,
+                is_mpf: false,
+            });
+            continue;
+        }
+
+        if pos + 2 > original_jpeg.len() {
+            pos = seg_start;
+            break;
+        }
+        let seg_size = u16::from_be_bytes([original_jpeg[pos], original_jpeg[pos + 1]]) as usize;
+        if seg_size < 2 || pos + seg_size > original_jpeg.len() {
+            pos = seg_start;
+            break;
+        }
+        let payload = &original_jpeg[pos + 2..pos + seg_size];
+        let is_exif = marker == APP1 && payload.len() >= 6 && payload[..6] == EXIF_HEADER;
+        let is_mpf = marker == APP2 && payload.len() >= 4 && &payload[..4] == b"MPF\0";
+        let seg_end = pos + seg_size;
+        segments.push(SegmentSpan {
+            marker,
+            start: seg_start,
+            end: seg_end,
+            is_exif,
+            is_mpf,
+        });
+        pos = seg_end;
     }
 
-    if pos < original_jpeg.len() {
-        output.extend_from_slice(&original_jpeg[pos..]);
+    let tail_start = pos;
+    let new_exif_total_len = 2 + exif_segment_size;
+
+    // 2. 重建输出：SOI + [保留前置 APP0] + 新 EXIF APP1 + 其余非 EXIF 段 + 剩余扫描/附加图数据
+    let mut output = Vec::with_capacity(original_jpeg.len() + new_exif_total_len);
+    output.extend_from_slice(&SOI);
+
+    let mut exif_inserted = false;
+    let mut old_mpf_start: Option<usize> = None;
+    let mut new_mpf_start: Option<usize> = None;
+
+    let write_new_exif = |out: &mut Vec<u8>| {
+        out.push(0xFF);
+        out.push(APP1);
+        out.extend_from_slice(&(exif_segment_size as u16).to_be_bytes());
+        out.extend_from_slice(&EXIF_HEADER);
+        out.extend_from_slice(exif_data);
+    };
+
+    for seg in &segments {
+        if seg.is_exif {
+            continue;
+        }
+        // JFIF APP0 保持在 SOI 之后第一位；遇到首个非 APP0 段前插入新 EXIF
+        if !exif_inserted && seg.marker != APP0 {
+            write_new_exif(&mut output);
+            exif_inserted = true;
+        }
+        if seg.is_mpf {
+            old_mpf_start = Some(seg.start);
+            new_mpf_start = Some(output.len());
+        }
+        output.extend_from_slice(&original_jpeg[seg.start..seg.end]);
+    }
+
+    if !exif_inserted {
+        write_new_exif(&mut output);
+    }
+
+    let new_tail_start = output.len();
+    output.extend_from_slice(&original_jpeg[tail_start..]);
+
+    // 3. 若存在 MPF 段，修正其中主图尺寸与附加图偏移（保护 Ultra HDR Gain Map）
+    if let (Some(old_mpf), Some(new_mpf)) = (old_mpf_start, new_mpf_start) {
+        let primary_delta = new_tail_start as isize - tail_start as isize;
+        let mpf_shift = new_mpf as isize - old_mpf as isize;
+        if primary_delta != 0 || mpf_shift != 0 {
+            patch_mpf_segment(&mut output, new_mpf, primary_delta, mpf_shift);
+        }
     }
 
     Ok(output)
+}
+
+/// 修正 JPEG APP2 MPF 段中的主图大小与后续附加图偏移。
+///
+/// 根据 CIPA DC-007：
+/// - Entry[0] 为主图：size += primary_delta，offset 固定为 0；
+/// - Entry[i>=1] 为附加图：offset 相对 MP Endian 字段（MPF 段起点 + 8），
+///   当主图长度变化 `primary_delta` 且 MPF 自身平移 `mpf_shift` 时，
+///   `new_offset = old_offset + (primary_delta - mpf_shift)`。
+fn patch_mpf_segment(
+    jpeg: &mut [u8],
+    mpf_seg_start: usize,
+    primary_delta: isize,
+    mpf_shift: isize,
+) {
+    if mpf_seg_start + 16 > jpeg.len() {
+        return;
+    }
+    let seg_len = u16::from_be_bytes([jpeg[mpf_seg_start + 2], jpeg[mpf_seg_start + 3]]) as usize;
+    let seg_end = mpf_seg_start + 2 + seg_len;
+    if seg_end > jpeg.len() || seg_len < 16 {
+        return;
+    }
+    let payload_start = mpf_seg_start + 4;
+    if &jpeg[payload_start..payload_start + 4] != b"MPF\0" {
+        return;
+    }
+
+    let tiff_base = payload_start + 4; // 即 mpf_seg_start + 8
+    let bo = match &jpeg[tiff_base..tiff_base + 2] {
+        b"II" => TiffByteOrder::LittleEndian,
+        b"MM" => TiffByteOrder::BigEndian,
+        _ => return,
+    };
+    if read_u16(jpeg, tiff_base + 2, bo) != 42 {
+        return;
+    }
+
+    let ifd_offset = read_u32(jpeg, tiff_base + 4, bo) as usize;
+    let ifd_pos = tiff_base + ifd_offset;
+    if ifd_pos + 2 > seg_end {
+        return;
+    }
+    let tag_count = read_u16(jpeg, ifd_pos, bo) as usize;
+    if ifd_pos + 2 + tag_count * 12 > seg_end {
+        return;
+    }
+
+    let mut num_images: usize = 0;
+    let mut entries_rel_offset: Option<usize> = None;
+
+    for i in 0..tag_count {
+        let e = ifd_pos + 2 + i * 12;
+        let tag = read_u16(jpeg, e, bo);
+        match tag {
+            0xB001 => num_images = read_u32(jpeg, e + 8, bo) as usize,
+            0xB002 => entries_rel_offset = Some(read_u32(jpeg, e + 8, bo) as usize),
+            _ => {}
+        }
+    }
+
+    let Some(entries_rel) = entries_rel_offset else {
+        return;
+    };
+    let entries_pos = tiff_base + entries_rel;
+    if num_images == 0 || entries_pos + num_images * 16 > seg_end {
+        return;
+    }
+
+    let offset_delta = primary_delta - mpf_shift;
+    for idx in 0..num_images {
+        let entry_pos = entries_pos + idx * 16;
+        if idx == 0 {
+            let old_size = read_u32(jpeg, entry_pos + 4, bo) as isize;
+            if let Ok(new_size) = u32::try_from(old_size + primary_delta) {
+                write_u32_slice(jpeg, entry_pos + 4, new_size, bo);
+            }
+        } else {
+            let old_offset = read_u32(jpeg, entry_pos + 8, bo);
+            if old_offset > 0 {
+                if let Ok(new_offset) = u32::try_from(old_offset as isize + offset_delta) {
+                    write_u32_slice(jpeg, entry_pos + 8, new_offset, bo);
+                }
+            }
+        }
+    }
+}
+
+fn write_u32_slice(data: &mut [u8], offset: usize, val: u32, bo: TiffByteOrder) {
+    let bytes = match bo {
+        TiffByteOrder::LittleEndian => val.to_le_bytes(),
+        TiffByteOrder::BigEndian => val.to_be_bytes(),
+    };
+    data[offset..offset + 4].copy_from_slice(&bytes);
+}
+
+/// 单次流式扫描 JPEG 头部，同时提取：
+/// - `ExifInfo`（若有 APP1 EXIF）
+/// - `is_hdr`（命中 ISO 21496-1 APP2 或 Adobe XMP `hdrgm:Version`）
+/// - `dimensions`（SOF0/1/2/3 像素宽高，作无 EXIF 尺寸时的兜底）
+///
+/// 非 APP1/APP2/SOF 段直接跳过而不分配堆内存，一次文件打开完成原本需要 2~3 次打开的工作。
+pub(super) fn read_jpeg_header_metadata(
+    file_path: &Path,
+) -> Result<(Option<ExifInfo>, bool, Option<(u32, u32)>), crate::error::AppError> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    const HEADER_LIMIT: u64 = 512 * 1024;
+    let file = std::fs::File::open(file_path)?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+
+    let mut soi = [0u8; 2];
+    if reader.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+        return Ok((None, false, None));
+    }
+
+    let mut exif_info: Option<ExifInfo> = None;
+    let mut is_hdr = false;
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut seg_buf: Vec<u8> = Vec::new();
+    let mut bytes_seen: u64 = 2;
+
+    loop {
+        if bytes_seen >= HEADER_LIMIT {
+            break;
+        }
+        let mut marker = [0u8; 2];
+        if reader.read_exact(&mut marker).is_err() || marker[0] != 0xFF {
+            break;
+        }
+        bytes_seen += 2;
+
+        let mut code = marker[1];
+        while code == 0xFF {
+            let mut next = [0u8; 1];
+            if reader.read_exact(&mut next).is_err() {
+                return Ok((exif_info, is_hdr, dimensions));
+            }
+            bytes_seen += 1;
+            code = next[0];
+        }
+
+        // SOS / EOI：头部结束
+        if code == 0xDA || code == 0xD9 {
+            break;
+        }
+
+        // 无长度字段标记
+        if code == 0x01 || (0xD0..=0xD8).contains(&code) {
+            continue;
+        }
+
+        let mut len_buf = [0u8; 2];
+        if reader.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        bytes_seen += 2;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len < 2 {
+            break;
+        }
+        let payload_len = len - 2;
+        bytes_seen += payload_len as u64;
+
+        let is_sof = matches!(
+            code,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        );
+
+        let need_payload = match code {
+            0xE1 => exif_info.is_none() || !is_hdr,
+            0xE2 => !is_hdr,
+            _ if is_sof => dimensions.is_none(),
+            _ => false,
+        };
+
+        if !need_payload {
+            if reader.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        seg_buf.resize(payload_len, 0);
+        if reader.read_exact(&mut seg_buf).is_err() {
+            break;
+        }
+
+        match code {
+            0xE1 => {
+                if exif_info.is_none() && seg_buf.starts_with(b"Exif\0\0") {
+                    if let Ok(parsed) = exif::Reader::new().read_raw(seg_buf[6..].to_vec()) {
+                        if let Ok(info) = parse_exif_data(&parsed) {
+                            exif_info = Some(info);
+                        }
+                    }
+                } else if !is_hdr
+                    && seg_buf.starts_with(b"http://ns.adobe.com/xap/1.0/")
+                    && seg_buf
+                        .windows(b"hdrgm:Version".len())
+                        .any(|w| w == b"hdrgm:Version")
+                {
+                    is_hdr = true;
+                }
+            }
+            0xE2 => {
+                if !is_hdr && seg_buf.starts_with(b"urn:iso:std:iso:ts:21496") {
+                    is_hdr = true;
+                }
+            }
+            _ if is_sof && payload_len >= 5 => {
+                let h = u16::from_be_bytes([seg_buf[1], seg_buf[2]]) as u32;
+                let w = u16::from_be_bytes([seg_buf[3], seg_buf[4]]) as u32;
+                if w > 0 && h > 0 {
+                    dimensions = Some((w, h));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((exif_info, is_hdr, dimensions))
 }
 
 // ── Utility functions ─────────────────────────────────────────────────────────

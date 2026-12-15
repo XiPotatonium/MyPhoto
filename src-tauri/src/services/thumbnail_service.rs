@@ -1,110 +1,193 @@
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, Cursor};
 use std::path::Path;
+use std::sync::Arc;
 
-use base64::Engine;
-use image::imageops::FilterType;
-use image::{ImageDecoder, ImageReader, DynamicImage};
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::codecs::jpeg::JpegEncoder;
+use image::metadata::Orientation;
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageReader, RgbImage};
 
-use crate::services::image_cache::get_cache;
+use crate::error::AppError;
+use crate::services::image_cache::{
+    PhotoCacheKey, ThumbCacheKey, photo_preview_cache, thumbnail_cache,
+};
 
-const THUMBNAIL_SIZE: u32 = 260;
+pub const DEFAULT_THUMBNAIL_SIZE: u32 = 380;
+const THUMB_JPEG_QUALITY: u8 = 82;
+const PHOTO_PREVIEW_JPEG_QUALITY: u8 = 92;
 
-/// 从图片字节数据加载图片（处理 EXIF 方向）
-/// 可被多种格式的解码路径复用（如 JPG/JPEG/PNG/BMP/TIFF 直接读取，RAF 提取内嵌 JPEG 后调用此函数）
-fn decode_image_bytes(image_bytes: &[u8]) -> Result<DynamicImage, crate::error::AppError> {
-    let cursor = Cursor::new(image_bytes);
-    let reader = ImageReader::new(cursor).with_guessed_format()?;
+/// 解码图像并返回 `(未旋转的 DynamicImage, EXIF Orientation)`。
+/// 缩略图路径先缩放到目标边长后再旋转，避免对 40MP 原图做全像素转置拷贝（提速并省内存）。
+fn decode_with_orientation_from_bytes(
+    image_bytes: &[u8],
+) -> Result<(DynamicImage, Orientation), AppError> {
+    let reader = ImageReader::new(Cursor::new(image_bytes)).with_guessed_format()?;
     let mut decoder = reader.into_decoder()?;
-    // orientation() 可能对某些格式(BMP等)不适用，使用默认值避免错误中断
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder)?;
-    img.apply_orientation(orientation);
-    Ok(img)
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder)?;
+    Ok((img, orientation))
 }
 
-/// 从标准图片文件（JPG/PNG/BMP/TIFF 等 image crate 支持的格式）加载
-fn load_standard_image(file_path: &Path) -> Result<DynamicImage, crate::error::AppError> {
-    let bytes = std::fs::read(file_path)?;
-    decode_image_bytes(&bytes)
+fn decode_standard_file_with_orientation(
+    file_path: &Path,
+) -> Result<(DynamicImage, Orientation), AppError> {
+    let file = File::open(file_path)?;
+    let reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder)?;
+    Ok((img, orientation))
 }
 
-/// 从 RAF 文件加载：提取内嵌 JPEG 后解码
-fn load_raf_image(file_path: &Path) -> Result<DynamicImage, crate::error::AppError> {
-    use crate::services::raw_decoders::raf_decoder::RafDecoder;
-    let decoder = RafDecoder::new(file_path)
-        .map_err(|e| crate::error::AppError::General(format!("Failed to decode RAF: {}", e)))?;
-    decode_image_bytes(&decoder.jpeg.data)
-}
-
-/// 从 DNG 文件加载：提取内嵌预览图后解码
-fn load_dng_image(file_path: &Path) -> Result<DynamicImage, crate::error::AppError> {
-    use crate::services::raw_decoders::dng_decoder::DngDecoder;
-    let decoder = DngDecoder::new(file_path)
-        .map_err(|e| crate::error::AppError::General(format!("Failed to decode DNG: {}", e)))?;
-    if decoder.preview.data.is_empty() {
-        // 如果没有预览图，尝试用标准方式加载
-        return load_standard_image(file_path);
-    }
-    decode_image_bytes(&decoder.preview.data)
-}
-
-/// 加载图片（用于缓存回调）
-/// 根据文件扩展名分发到对应的格式解码器，便于未来扩展新格式
-fn load_image(file_path: &Path) -> Result<DynamicImage, crate::error::AppError> {
+fn load_image_with_orientation(file_path: &Path) -> Result<(DynamicImage, Orientation), AppError> {
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_lowercase();
+        .to_ascii_lowercase();
 
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "tif" | "tiff" | "bmp" => load_standard_image(file_path),
-        "raf" => load_raf_image(file_path),
-        "dng" => load_dng_image(file_path),
-        _ => Err(crate::error::AppError::General(format!(
-            "Unsupported format: {}",
-            ext
-        ))),
+        "jpg" | "jpeg" | "png" | "tif" | "tiff" | "bmp" => {
+            decode_standard_file_with_orientation(file_path)
+        }
+        "raf" => {
+            let jpeg_data = crate::services::raw_decoders::raf_decoder::extract_embedded_jpeg(
+                file_path,
+            )
+            .map_err(|e| AppError::General(format!("Failed to decode RAF: {}", e)))?;
+            decode_with_orientation_from_bytes(&jpeg_data)
+        }
+        "dng" => {
+            let preview = crate::services::raw_decoders::dng_decoder::extract_best_preview(
+                file_path,
+            )
+            .map_err(|e| AppError::General(format!("Failed to decode DNG: {}", e)))?;
+            if preview.data.is_empty() {
+                return decode_standard_file_with_orientation(file_path);
+            }
+            decode_with_orientation_from_bytes(&preview.data)
+        }
+        _ => Err(AppError::General(format!("Unsupported format: {}", ext))),
     }
 }
 
-pub async fn generate_thumbnail(file_path: &Path) -> Result<String, crate::error::AppError> {
-    // 使用缓存获取或加载图片
-    let cache = get_cache();
-    let img = cache.get_or_load(file_path, load_image).await?;
-
-    let thumb = img.resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Triangle);
-
-    let mut buf = Vec::new();
-    let mut cursor = Cursor::new(&mut buf);
-    thumb.write_to(&mut cursor, image::ImageFormat::Jpeg)?;
-
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-    Ok(b64)
+/// 计算等比放入 `max_size × max_size` 框内的目标宽高（不放大原图）。
+fn fit_dimensions(src_w: u32, src_h: u32, max_size: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (1, 1);
+    }
+    let max_dim = src_w.max(src_h);
+    if max_dim <= max_size {
+        return (src_w, src_h);
+    }
+    let scale = max_size as f64 / max_dim as f64;
+    let dst_w = ((src_w as f64 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f64 * scale).round() as u32).max(1);
+    (dst_w, dst_h)
 }
 
-/// 读取大图字节用于前端显示
-/// JPEG/PNG 直接返回原始文件字节（不解码不重编码，保留 Ultra HDR gain map 等附加数据，
-/// EXIF 方向由浏览器 image-orientation: from-image 默认行为处理）；
-/// 其他格式沿用解码 + 重编码为 JPEG 的链路
-pub async fn read_image_bytes(file_path: &Path) -> Result<Vec<u8>, crate::error::AppError> {
+/// 使用 `fast_image_resize` SIMD 引擎将图像快速缩放到目标尺寸。
+fn simd_resize_rgb8(img: DynamicImage, max_size: u32) -> Result<DynamicImage, AppError> {
+    let rgb = img.into_rgb8();
+    let (src_w, src_h) = rgb.dimensions();
+    let (dst_w, dst_h) = fit_dimensions(src_w, src_h, max_size);
+
+    if dst_w == src_w && dst_h == src_h {
+        return Ok(DynamicImage::ImageRgb8(rgb));
+    }
+
+    let src_view = FirImage::from_vec_u8(src_w, src_h, rgb.into_raw(), PixelType::U8x3)
+        .map_err(|e| AppError::General(format!("fast_image_resize src error: {}", e)))?;
+    let mut dst_view = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilterType::Bilinear));
+    resizer
+        .resize(&src_view, &mut dst_view, &options)
+        .map_err(|e| AppError::General(format!("fast_image_resize error: {}", e)))?;
+
+    let resized = RgbImage::from_raw(dst_w, dst_h, dst_view.into_vec())
+        .ok_or_else(|| AppError::General("Failed to construct resized RGB image".into()))?;
+    Ok(DynamicImage::ImageRgb8(resized))
+}
+
+fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>, AppError> {
+    let mut buf = Vec::with_capacity(32 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder.encode(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(buf)
+}
+
+/// 生成或从二级缓存（RAM + 磁盘）读取缩略图 JPEG 字节。
+pub async fn generate_thumbnail_bytes(
+    file_path: &Path,
+    max_size: u32,
+) -> Result<Arc<Vec<u8>>, AppError> {
+    let size = max_size.clamp(120, 520);
+    let path_buf = file_path.to_path_buf();
+    let key = tokio::task::spawn_blocking({
+        let p = path_buf.clone();
+        move || ThumbCacheKey::from_file(&p, size)
+    })
+    .await
+    .map_err(|e| AppError::General(format!("stat task failed: {}", e)))??;
+
+    thumbnail_cache()
+        .get_or_generate(key, move || {
+            let (img, orientation) = load_image_with_orientation(&path_buf)?;
+            // 先 SIMD 缩放到小尺寸，再对小图做 EXIF 方向旋转（比先旋原图快两个数量级）
+            let mut thumb = simd_resize_rgb8(img, size)?;
+            thumb.apply_orientation(orientation);
+            let rgb = thumb.into_rgb8();
+            encode_rgb_jpeg(&rgb, THUMB_JPEG_QUALITY)
+        })
+        .await
+}
+
+/// 读取大图显示字节及 MIME 类型：
+/// - JPG/JPEG/PNG：直接异步读取原始文件字节（零重编码，保留 Ultra HDR Gain Map 与 ICC）
+/// - RAF/DNG/TIF/BMP：按需解码并经由 `PhotoPreviewCache` 缓存 JPEG 字节
+pub async fn read_photo_bytes(file_path: &Path) -> Result<(Arc<Vec<u8>>, &'static str), AppError> {
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_lowercase();
+        .to_ascii_lowercase();
 
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" => Ok(std::fs::read(file_path)?),
+        "jpg" | "jpeg" => {
+            let bytes = tokio::fs::read(file_path).await?;
+            Ok((Arc::new(bytes), "image/jpeg"))
+        }
+        "png" => {
+            let bytes = tokio::fs::read(file_path).await?;
+            Ok((Arc::new(bytes), "image/png"))
+        }
         _ => {
-            // 使用缓存获取或加载图片（load_image 处理 EXIF 方向）
-            let cache = get_cache();
-            let img = cache.get_or_load(file_path, load_image).await?;
+            let path_buf = file_path.to_path_buf();
+            let key = tokio::task::spawn_blocking({
+                let p = path_buf.clone();
+                move || PhotoCacheKey::from_file(&p)
+            })
+            .await
+            .map_err(|e| AppError::General(format!("stat task failed: {}", e)))??;
 
-            let mut buf = Vec::new();
-            let mut cursor = Cursor::new(&mut buf);
-            img.write_to(&mut cursor, image::ImageFormat::Jpeg)?;
-            Ok(buf)
+            let bytes = photo_preview_cache()
+                .get_or_generate(key, move || {
+                    let (mut img, orientation) = load_image_with_orientation(&path_buf)?;
+                    img.apply_orientation(orientation);
+                    let rgb = img.into_rgb8();
+                    encode_rgb_jpeg(&rgb, PHOTO_PREVIEW_JPEG_QUALITY)
+                })
+                .await?;
+            Ok((bytes, "image/jpeg"))
         }
     }
 }

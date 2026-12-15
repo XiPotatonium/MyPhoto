@@ -6,38 +6,53 @@ pub(crate) mod dng;
 pub(crate) mod bmp;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::thread;
+
+use rayon::prelude::*;
 
 use crate::models::exif::{ExifInfo, ExifWriteRequest};
 
 // ── read ──────────────────────────────────────────────────────────────────────
 
-/// Read EXIF info from any supported image file.
-/// Dispatches to the appropriate format-specific reader based on file extension.
-///
-/// Image dimensions do not depend on EXIF: when the EXIF data lacks
-/// PixelXDimension/PixelYDimension (or the file has no EXIF at all), the
-/// dimensions are read from the image header itself as a fallback.
-pub fn read_exif(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
+/// 一次读取图片的 EXIF 信息与 Ultra HDR 标记（JPEG 单次文件打开完成 EXIF + HDR + 尺寸）。
+pub fn read_metadata(file_path: &Path) -> Result<(ExifInfo, bool), crate::error::AppError> {
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
 
-    let result = match ext.as_deref() {
-        Some("raf") => raf::read_exif_raf(file_path),
-        Some("dng") => dng::read_exif_dng(file_path),
-        Some("tif") | Some("tiff") => tiff::read_exif_tiff(file_path),
-        Some("bmp") => bmp::read_exif_bmp(file_path),
-        _ => jpg::read_exif_jpg(file_path),
-    };
-
-    let mut info = match result {
-        Ok(info) => info,
-        // 文件没有 EXIF 数据时不整体失败，仍返回带尺寸兜底的基础信息
-        Err(crate::error::AppError::Exif(_)) => ExifInfo::default(),
-        Err(e) => return Err(e),
+    let (mut info, is_hdr) = match ext.as_deref() {
+        Some("jpg") | Some("jpeg") => {
+            let (exif_opt, hdr, sof_dims) = common::read_jpeg_header_metadata(file_path)?;
+            let mut info = exif_opt.unwrap_or_default();
+            if info.image_width.is_none() || info.image_height.is_none() {
+                if let Some((w, h)) = sof_dims {
+                    info.image_width = Some(w);
+                    info.image_height = Some(h);
+                }
+            }
+            (info, hdr)
+        }
+        Some("raf") => match raf::read_exif_raf(file_path) {
+            Ok(info) => (info, false),
+            Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
+            Err(e) => return Err(e),
+        },
+        Some("dng") => match dng::read_exif_dng(file_path) {
+            Ok(info) => (info, false),
+            Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
+            Err(e) => return Err(e),
+        },
+        Some("tif") | Some("tiff") => match tiff::read_exif_tiff(file_path) {
+            Ok(info) => (info, false),
+            Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
+            Err(e) => return Err(e),
+        },
+        Some("bmp") => (bmp::read_exif_bmp(file_path)?, false),
+        _ => match jpg::read_exif_jpg(file_path) {
+            Ok(info) => (info, false),
+            Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
+            Err(e) => return Err(e),
+        },
     };
 
     if info.image_width.is_none() || info.image_height.is_none() {
@@ -55,7 +70,12 @@ pub fn read_exif(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
         }
     }
 
-    Ok(info)
+    Ok((info, is_hdr))
+}
+
+/// Read EXIF info from any supported image file.
+pub fn read_exif(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
+    read_metadata(file_path).map(|(info, _)| info)
 }
 
 /// 从图像文件本身读取像素尺寸（仅解析文件头，不解码像素数据）。
@@ -64,44 +84,28 @@ fn read_image_dimensions(file_path: &Path, ext: Option<&str>) -> Option<(u32, u3
     use std::io::Cursor;
 
     match ext {
-        // RAF：image crate 不支持该容器，仅读内嵌 JPEG 前缀从头部解析尺寸
+        // RAF：单句柄读取内嵌 JPEG 前缀从头部解析尺寸
         Some("raf") => {
-            use crate::services::raw_decoders::raf_decoder::{JpegData, RafHeader};
             const RAF_PREFIX_LEN: usize = 512 * 1024;
-            let header = RafHeader::parse(file_path).ok()?;
-            let jpeg = JpegData::extract_prefix(
+            let jpeg_data = crate::services::raw_decoders::raf_decoder::extract_embedded_jpeg_prefix(
                 file_path,
-                header.offset_jpg_offset,
-                header.offset_jpg_length,
                 RAF_PREFIX_LEN,
             )
             .ok()?;
-            let reader = image::ImageReader::new(Cursor::new(&jpeg.data))
+            let reader = image::ImageReader::new(Cursor::new(&jpeg_data))
                 .with_guessed_format()
                 .ok()?;
             reader.into_dimensions().ok()
         }
-        // DNG：仅解析 IFD 链，优先用 tag 256/257 的预览尺寸，其次从预览前缀读取
+        // DNG：单句柄从 IFD 链读预览尺寸或前缀
         Some("dng") => {
-            use crate::services::raw_decoders::dng_decoder::{
-                DngDecoder, DngIfdChain, DngPreviewData,
-            };
             const DNG_PREFIX_LEN: usize = 512 * 1024;
-            let DngIfdChain {
-                header,
-                main_ifd,
-                sub_ifds,
-            } = DngDecoder::parse_ifds(file_path).ok()?;
-            for ifd in std::iter::once(&main_ifd).chain(sub_ifds.iter()) {
-                let preview = match DngPreviewData::extract_prefix(
-                    file_path,
-                    ifd,
-                    header.byte_order,
-                    DNG_PREFIX_LEN,
-                ) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
+            let prefixes = crate::services::raw_decoders::dng_decoder::extract_preview_prefixes(
+                file_path,
+                DNG_PREFIX_LEN,
+            )
+            .ok()?;
+            for preview in prefixes {
                 if preview.width > 0 && preview.height > 0 {
                     return Some((preview.width, preview.height));
                 }
@@ -241,45 +245,20 @@ pub fn write_exif_fields(
     }
 
     if jpg_paths.len() == 1 {
-        // Single file — skip thread overhead
         let path = Path::new(jpg_paths[0].as_str());
         return jpg::write_exif_fields_jpg(path, req);
     }
 
-    let num_threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(jpg_paths.len());
+    let errors: Vec<String> = jpg_paths
+        .par_iter()
+        .filter_map(|file_path_str| {
+            let path = Path::new(file_path_str.as_str());
+            jpg::write_exif_fields_jpg(path, req)
+                .err()
+                .map(|e| format!("{}: {}", file_path_str, e))
+        })
+        .collect();
 
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let chunk_size = (jpg_paths.len() + num_threads - 1) / num_threads;
-    let mut handles = vec![];
-
-    for chunk in jpg_paths.chunks(chunk_size) {
-        let chunk_owned: Vec<String> = chunk.iter().map(|s| s.to_string()).collect();
-        let errors_clone = Arc::clone(&errors);
-        let req_clone = req.clone();
-
-        let handle = thread::spawn(move || {
-            for file_path_str in chunk_owned {
-                let path = Path::new(&file_path_str);
-                if let Err(e) = jpg::write_exif_fields_jpg(path, &req_clone) {
-                    let mut errs = errors_clone.lock().unwrap();
-                    errs.push(format!("{}: {}", file_path_str, e));
-                }
-            }
-        });
-
-        handles.push(handle);
-    }
-
-    for handle in handles {
-        handle.join().map_err(|_| {
-            crate::error::AppError::General("Thread panicked during EXIF write".to_string())
-        })?;
-    }
-
-    let errors = errors.lock().unwrap();
     if !errors.is_empty() {
         return Err(crate::error::AppError::General(format!(
             "Failed to write EXIF to {} file(s): {}",
@@ -385,6 +364,82 @@ mod tests {
                 "round {round}: .jpg 里出现了 TIFF 内容（临时文件重名冲突）"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归测试：向 Ultra HDR JPEG 写入评分/相机信息后，MPF 的主图大小与增益图偏移
+    /// 必须随之更新，确保第二张增益图仍可定位且 HDR 标记不丢失。
+    #[test]
+    fn test_write_exif_preserves_ultra_hdr_mpf() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_output")
+            .join(format!("hdr_exif_preserve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_tif = dir.join("scene.tif");
+        let mut img = image::RgbImage::new(32, 24);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([((x * 8).min(255)) as u8, ((y * 10).min(255)) as u8, 200]);
+        }
+        img.save_with_format(&src_tif, image::ImageFormat::Tiff).unwrap();
+
+        let outcome = crate::services::hdr_service::convert_file_to_hdr(&src_tif, None)
+            .expect("convert_file_to_hdr should succeed");
+        let hdr_jpg = outcome.output_path;
+
+        // 写入较长的 EXIF 字段，强制改变 APP1 长度
+        let req = ExifWriteRequest {
+            rating: Some(5),
+            camera_make: Some("FUJIFILM".to_string()),
+            camera_model: Some("X-T5 Ultra HDR Preservation Test".to_string()),
+            lens_model: Some("XF 35mm F1.4 R".to_string()),
+            ..Default::default()
+        };
+        jpg::write_exif_fields_jpg(&hdr_jpg, &req).expect("writing EXIF to HDR jpg should succeed");
+
+        // 1. 单次元数据扫描应同时读到新 EXIF 和 is_hdr == true
+        let (info, is_hdr) = read_metadata(&hdr_jpg).expect("read_metadata should succeed");
+        assert!(is_hdr, "Ultra HDR flag must remain true after EXIF write");
+        assert_eq!(info.rating, Some(5));
+        assert_eq!(info.camera_make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(
+            info.camera_model.as_deref(),
+            Some("X-T5 Ultra HDR Preservation Test")
+        );
+
+        // 2. 验证 MPF 中的主图大小与附加增益图起点仍精确指向第二张 JPEG SOI (FF D8)
+        let bytes = std::fs::read(&hdr_jpg).unwrap();
+        let mut pos = 2usize;
+        let mut mpf_start = None;
+        while pos + 4 <= bytes.len() && bytes[pos] == 0xFF {
+            let marker = bytes[pos + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            if marker == 0xE2 && pos + 8 <= bytes.len() && &bytes[pos + 4..pos + 8] == b"MPF\0" {
+                mpf_start = Some(pos);
+                break;
+            }
+            pos += 2 + len;
+        }
+        let mpf_start = mpf_start.expect("MPF segment must exist");
+        let tiff = mpf_start + 8;
+        let primary_size = u32::from_le_bytes(bytes[tiff + 54..tiff + 58].try_into().unwrap()) as usize;
+        let secondary_size = u32::from_le_bytes(bytes[tiff + 70..tiff + 74].try_into().unwrap()) as usize;
+        let secondary_offset = u32::from_le_bytes(bytes[tiff + 74..tiff + 78].try_into().unwrap()) as usize;
+
+        let secondary_start = tiff + secondary_offset;
+        assert_eq!(primary_size, secondary_start, "MPF primary_size must equal secondary_start");
+        assert_eq!(secondary_start + secondary_size, bytes.len(), "secondary image must end at EOF");
+        assert_eq!(&bytes[secondary_start..secondary_start + 2], &[0xFF, 0xD8], "secondary_start must point to JPEG SOI");
+
+        // 增益图仍可正常解码
+        let gain = image::load_from_memory(&bytes[secondary_start..]).expect("gain map JPEG must decode");
+        assert_eq!(gain.width(), 32);
+        assert_eq!(gain.height(), 24);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { ImageOff, Star, Info } from 'lucide-vue-next'
 import type { ImageGroup } from '../../types/image'
 import { cn } from '../../lib/utils'
 
-defineProps<{
+const props = defineProps<{
   image: ImageGroup
-  thumbnail: string | null
+  thumbnailUrl: string | null
   selected: boolean
   size?: 'normal' | 'large'
   // 当前右侧详情面板正在展示这张图：此时 i 按钮常显并高亮
@@ -20,6 +21,11 @@ const emit = defineEmits<{
   dblclick: [e: MouseEvent]
   'info-click': [image: ImageGroup]
 }>()
+
+const imgError = ref(false)
+watch(() => props.thumbnailUrl, () => {
+  imgError.value = false
+})
 </script>
 
 <template>
@@ -34,10 +40,13 @@ const emit = defineEmits<{
   >
     <div class="thumb-container">
       <img
-        v-if="thumbnail"
-        :src="'data:image/jpeg;base64,' + thumbnail"
+        v-if="thumbnailUrl && !imgError"
+        :src="thumbnailUrl"
         class="thumb-img"
+        loading="lazy"
+        decoding="async"
         draggable="false"
+        @error="imgError = true"
       />
       <div v-else class="thumb-placeholder">
         <ImageOff class="h-8 w-8 text-muted-foreground/50" />

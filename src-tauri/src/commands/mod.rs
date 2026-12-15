@@ -1,11 +1,11 @@
 pub mod exif_cmd;
 pub mod filesystem;
 pub mod hdr_cmd;
-pub mod thumbnail;
 pub mod trash_cmd;
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+
 use crate::error::AppError;
 
 /// 后台批量任务的进度事件（事件名 `task-progress`）。
@@ -37,9 +37,8 @@ pub fn batch_concurrency(item_count: usize) -> usize {
 }
 
 /// 当前有效的文件夹加载会话。
-/// 每次目录加载（`list_directory_contents` / `list_images`）都会注册新会话，
-/// 上一轮遗留的缩略图 / EXIF 批量任务
-/// 据此提前退出，避免快速切换文件夹时旧任务继续占用并发槽与磁盘 IO。
+/// 每次目录加载（`list_directory_contents`）都会注册新会话，
+/// 上一轮遗留的 EXIF 批量任务据此提前退出。
 static ACTIVE_LOAD_SESSION: LazyLock<Mutex<Option<String>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -58,10 +57,7 @@ pub fn is_load_session_active(session_id: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Windows 的 `std::fs::canonicalize` 返回 `\\?\E:\...` 形式的 NT 扩展路径。
-/// 这个前缀会经由 `FolderItem.path` 一路传到前端，让路径面包屑显示成
-/// `\\?\E:`，还会被当成 UNC 网络路径。统一转回普通 Win32 路径。
-/// `\\?\UNC\host\share` 需要还原成 `\\host\share`，其余直接去掉前缀。
+/// Windows 的 `std::fs::canonicalize` 返回 `\\?\E:\...` 形式的 NT 扩展路径，统一还原回普通 Win32 路径。
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -77,12 +73,10 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 /// Canonicalize a file path and verify it points to an existing file.
-/// Returns the normalized path to prevent path injection.
 pub fn validate_file_path(raw: &str) -> Result<PathBuf, AppError> {
     let path = Path::new(raw);
-    let canonical = std::fs::canonicalize(path).map_err(|_| {
-        AppError::General(format!("Invalid or inaccessible path: {}", raw))
-    })?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| AppError::General(format!("Invalid or inaccessible path: {}", raw)))?;
     if !canonical.is_file() {
         return Err(AppError::General(format!("Path is not a file: {}", raw)));
     }
@@ -90,14 +84,15 @@ pub fn validate_file_path(raw: &str) -> Result<PathBuf, AppError> {
 }
 
 /// Canonicalize a directory path and verify it points to an existing directory.
-/// Returns the normalized path to prevent path injection.
 pub fn validate_dir_path(raw: &str) -> Result<PathBuf, AppError> {
     let path = Path::new(raw);
-    let canonical = std::fs::canonicalize(path).map_err(|_| {
-        AppError::General(format!("Invalid or inaccessible path: {}", raw))
-    })?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| AppError::General(format!("Invalid or inaccessible path: {}", raw)))?;
     if !canonical.is_dir() {
-        return Err(AppError::General(format!("Path is not a directory: {}", raw)));
+        return Err(AppError::General(format!(
+            "Path is not a directory: {}",
+            raw
+        )));
     }
     Ok(strip_verbatim_prefix(canonical))
 }

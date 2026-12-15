@@ -93,23 +93,6 @@ input, select, textarea {
 }
 
 /* --------------------------------------------
-   Theme Transitions
-   -------------------------------------------- */
-*,
-*::before,
-*::after {
-  transition-property: background-color, border-color, color, fill, stroke;
-  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
-  transition-duration: 0ms;
-}
-
-.theme-transitioning *,
-.theme-transitioning *::before,
-.theme-transitioning *::after {
-  transition-duration: 200ms;
-}
-
-/* --------------------------------------------
    @theme inline - Tailwind v4 Theme Configuration
    -------------------------------------------- */
 @theme inline {
@@ -370,8 +353,7 @@ input, select, textarea {
    allow in info panels and dialogs
    -------------------------------------------- */
 .image-browser,
-.image-viewer,
-.directory-tree {
+.image-viewer {
   user-select: none;
 }
 

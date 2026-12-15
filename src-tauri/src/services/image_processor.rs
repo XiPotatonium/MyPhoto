@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
 
 use crate::models::image::{DirectoryContents, FolderItem, ImageGroup};
 
@@ -7,121 +9,76 @@ const IMAGE_EXTENSIONS_JPG: &[&str] = &["jpg", "jpeg", "png"];
 const IMAGE_EXTENSIONS_RAW: &[&str] = &["raf", "tif", "tiff", "bmp", "dng"];
 
 fn is_image_file(ext: &str) -> bool {
-    let lower = ext.to_lowercase();
+    let lower = ext.to_ascii_lowercase();
     IMAGE_EXTENSIONS_JPG.contains(&lower.as_str()) || IMAGE_EXTENSIONS_RAW.contains(&lower.as_str())
 }
 
 fn is_jpg_ext(ext: &str) -> bool {
-    let lower = ext.to_lowercase();
+    let lower = ext.to_ascii_lowercase();
     IMAGE_EXTENSIONS_JPG.contains(&lower.as_str())
 }
 
 fn is_raw_ext(ext: &str) -> bool {
-    let lower = ext.to_lowercase();
+    let lower = ext.to_ascii_lowercase();
     IMAGE_EXTENSIONS_RAW.contains(&lower.as_str())
 }
 
-/// 检测 JPEG 是否为 Gain Map HDR（Ultra HDR / ISO 21496-1）
-/// 仅解析文件头部的 JPEG 段（到 SOS 为止），命中以下任一标志即为 HDR：
-/// - APP2 段内容以 "urn:iso:std:iso:ts:21496" 开头（ISO 21496-1 gain map）
-/// - APP1 XMP 段中包含 "hdrgm:Version"（Adobe gain map）
-/// 解析失败一律视为非 HDR
-fn is_hdr_jpeg(path: &Path) -> bool {
-    use std::io::{BufReader, Read};
-
-    // 逐段流式读取头部，遇到 SOS/EOI 立即停止。
-    // 旧实现用 take(512KB).read_to_end() 会把整个上限读满才解析，
-    // 而实际头部段通常只有几十 KB（实测样例 76.5 KB），大文件夹中会放大成数百 MB 无效 IO。
-    const HEADER_LIMIT: u64 = 512 * 1024;
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut reader = BufReader::new(file.take(HEADER_LIMIT));
-
-    let mut soi = [0u8; 2];
-    if reader.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
-        return false;
-    }
-
-    loop {
-        let mut marker = [0u8; 2];
-        if reader.read_exact(&mut marker).is_err() || marker[0] != 0xFF {
-            return false;
-        }
-
-        // 跳过 JPEG 允许的 0xFF 填充字节
-        let mut code = marker[1];
-        while code == 0xFF {
-            let mut next = [0u8; 1];
-            if reader.read_exact(&mut next).is_err() {
-                return false;
-            }
-            code = next[0];
-        }
-
-        // SOS/EOI 之后为压缩数据，头部段解析结束
-        if code == 0xDA || code == 0xD9 {
-            return false;
-        }
-
-        let mut len_buf = [0u8; 2];
-        if reader.read_exact(&mut len_buf).is_err() {
-            return false;
-        }
-        let len = ((len_buf[0] as usize) << 8) | len_buf[1] as usize;
-        if len < 2 {
-            return false;
-        }
-
-        let mut data = vec![0u8; len - 2];
-        if reader.read_exact(&mut data).is_err() {
-            return false;
-        }
-
-        let is_hdr = match code {
-            0xE2 => data.starts_with(b"urn:iso:std:iso:ts:21496"),
-            0xE1 => {
-                data.starts_with(b"http://ns.adobe.com/xap/1.0/")
-                    && data
-                        .windows(b"hdrgm:Version".len())
-                        .any(|w| w == b"hdrgm:Version")
-            }
-            _ => false,
-        };
-        if is_hdr {
-            return true;
-        }
-    }
+fn is_jpeg_only_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
 }
 
-pub fn list_images(dir_path: &Path) -> Result<Vec<ImageGroup>, std::io::Error> {
+/// 单次 `read_dir` 遍历目录，同时收集子文件夹与图片组：
+/// 1. 使用 `entry.file_type()` 避免额外的 `stat` 系统调用；
+/// 2. 所有直属子文件夹的封面/计数扫描通过 `rayon` 并行执行；
+/// 3. 不再阻塞打开所有 JPG 做 HDR 头检测——`is_hdr` 与 EXIF 合并在异步阶段单次打开文件头完成，
+///    让进入目录的首屏响应达到毫秒级。
+pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std::io::Error> {
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     let mut groups: HashMap<String, ImageGroup> = HashMap::new();
 
-    let entries = std::fs::read_dir(dir_path)?;
-
-    for entry in entries.filter_map(|e| e.ok()) {
+    for entry in std::fs::read_dir(dir_path)?.filter_map(|e| e.ok()) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if !path.is_file() {
+
+        // 符号链接按目标类型判断
+        let (is_dir, is_file) = if file_type.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(m) => (m.is_dir(), m.is_file()),
+                Err(_) => continue,
+            }
+        } else {
+            (file_type.is_dir(), file_type.is_file())
+        };
+
+        if is_dir {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // 隐藏目录不展示，与资源管理器习惯一致
+            if !name.starts_with('.') {
+                subdirs.push((name.to_string(), path));
+            }
             continue;
         }
 
-        let ext = match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) => ext.to_string(),
-            None => continue,
-        };
-
-        if !is_image_file(&ext) {
+        if !is_file {
             continue;
         }
 
-        let base_name = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(name) => name.to_string(),
-            None => continue,
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !is_image_file(ext) {
+            continue;
+        }
+        let Some(base_name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
         };
 
+        let base_name = base_name.to_string();
         let path_str = path.to_string_lossy().to_string();
-
         let metadata = entry.metadata().ok();
 
         let modified_time = metadata
@@ -141,9 +98,10 @@ pub fn list_images(dir_path: &Path) -> Result<Vec<ImageGroup>, std::io::Error> {
             });
 
         let group = groups.entry(base_name.clone()).or_insert_with(|| ImageGroup {
-            base_name: base_name.clone(),
+            base_name,
             jpg_path: None,
             raw_path: None,
+            all_paths: Vec::new(),
             file_count: 0,
             is_hdr: false,
             modified_time: None,
@@ -151,15 +109,19 @@ pub fn list_images(dir_path: &Path) -> Result<Vec<ImageGroup>, std::io::Error> {
             exif_info: None,
         });
 
-        group.file_count += 1;
+        group.all_paths.push(path_str.clone());
+        group.file_count = group.all_paths.len() as u32;
 
-        if is_jpg_ext(&ext) {
-            group.jpg_path = Some(path_str);
-        } else if is_raw_ext(&ext) {
+        if is_jpg_ext(ext) {
+            // 同组若同时存在 .jpg 与 .png，优先以 .jpg/.jpeg 作为主展示压缩图
+            let replace = group.jpg_path.is_none() || is_jpeg_only_ext(ext);
+            if replace {
+                group.jpg_path = Some(path_str);
+            }
+        } else if is_raw_ext(ext) && group.raw_path.is_none() {
             group.raw_path = Some(path_str);
         }
 
-        // Use the most recent modified time
         if modified_time.is_some()
             && (group.modified_time.is_none()
                 || modified_time.as_ref() > group.modified_time.as_ref())
@@ -167,7 +129,6 @@ pub fn list_images(dir_path: &Path) -> Result<Vec<ImageGroup>, std::io::Error> {
             group.modified_time = modified_time;
         }
 
-        // Use the earliest file creation time
         if file_created_time.is_some()
             && (group.file_created_time.is_none()
                 || file_created_time.as_ref() < group.file_created_time.as_ref())
@@ -176,31 +137,19 @@ pub fn list_images(dir_path: &Path) -> Result<Vec<ImageGroup>, std::io::Error> {
         }
     }
 
-    // 并行检测每个图片组的 JPEG 是否为 gain map HDR。
-    // EXIF 不在此处读取：改为前端拿到列表后通过 read_exif_batch 异步补齐，
-    // 使 list_images 快速返回。
-    // 使用 std::thread::scope 做数据并行（无需额外依赖，与本项目 EXIF 写入并行方式一致）。
-    let mut group_refs: Vec<&mut ImageGroup> = groups.values_mut().collect();
-    detect_hdr_parallel(&mut group_refs);
+    // 并行扫描直属子目录的封面图与直属照片数量（严格只看一层，不递归孙目录）
+    let mut folders: Vec<FolderItem> = subdirs
+        .into_par_iter()
+        .map(|(name, path)| scan_single_folder(name, path))
+        .collect();
+    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
-    let result: Vec<ImageGroup> = groups.into_values().collect();
+    let images: Vec<ImageGroup> = groups.into_values().collect();
 
-    // 排序逻辑已移至前端，后端返回原始列表
-    Ok(result)
+    Ok(DirectoryContents { folders, images })
 }
 
-/// 0.3.0：目录树移除后，一次 IPC 取回「子文件夹 + 图片组」。
-/// 前端拿到即可立刻渲染混合网格，不用再发一次目录扫描命令。
-pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std::io::Error> {
-    Ok(DirectoryContents {
-        folders: list_folders(dir_path)?,
-        images: list_images(dir_path)?,
-    })
-}
-
-/// 列出直属子文件夹，并为每个文件夹挑一张封面照片。
-/// 严格只看一层：不递归扫描孙目录，避免大图库上出现不可控的 IO。
-fn list_folders(dir_path: &Path) -> Result<Vec<FolderItem>, std::io::Error> {
+fn scan_single_folder(name: String, path: PathBuf) -> FolderItem {
     fn smaller(current: &Option<String>, candidate: &str) -> bool {
         match current {
             Some(c) => candidate < c.as_str(),
@@ -208,106 +157,49 @@ fn list_folders(dir_path: &Path) -> Result<Vec<FolderItem>, std::io::Error> {
         }
     }
 
-    let mut folders = Vec::new();
-    for entry in std::fs::read_dir(dir_path)?.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        // 隐藏目录不展示，与资源管理器习惯一致
-        if name.starts_with('.') {
-            continue;
-        }
+    let mut stems: HashSet<String> = HashSet::new();
+    let mut cover_compressed: Option<String> = None;
+    let mut cover_any: Option<String> = None;
 
-        let mut stems: HashSet<String> = HashSet::new();
-        let mut cover_compressed: Option<String> = None;
-        let mut cover_any: Option<String> = None;
-
-        if let Ok(children) = std::fs::read_dir(&path) {
-            for child in children.filter_map(|e| e.ok()) {
-                let child_path = child.path();
-                if !child_path.is_file() {
-                    continue;
-                }
-                let ext = match child_path.extension().and_then(|e| e.to_str()) {
-                    Some(e) => e.to_string(),
-                    None => continue,
-                };
-                if !is_image_file(&ext) {
-                    continue;
-                }
-                // 同名 JPG + RAW 属于同一张照片
-                if let Some(stem) = child_path.file_stem().and_then(|s| s.to_str()) {
-                    stems.insert(stem.to_string());
-                }
-                let path_str = child_path.to_string_lossy().to_string();
-                // 取字典序最小者作为稳定封面；优先压缩格式（解码更快）
-                if is_jpg_ext(&ext) && smaller(&cover_compressed, &path_str) {
-                    cover_compressed = Some(path_str.clone());
-                }
-                if smaller(&cover_any, &path_str) {
-                    cover_any = Some(path_str);
-                }
+    if let Ok(children) = std::fs::read_dir(&path) {
+        for child in children.filter_map(|e| e.ok()) {
+            let is_file = child
+                .file_type()
+                .map(|ft| {
+                    if ft.is_symlink() {
+                        child.path().is_file()
+                    } else {
+                        ft.is_file()
+                    }
+                })
+                .unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let child_path = child.path();
+            let Some(ext) = child_path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !is_image_file(ext) {
+                continue;
+            }
+            if let Some(stem) = child_path.file_stem().and_then(|s| s.to_str()) {
+                stems.insert(stem.to_string());
+            }
+            let path_str = child_path.to_string_lossy().to_string();
+            if is_jpg_ext(ext) && smaller(&cover_compressed, &path_str) {
+                cover_compressed = Some(path_str.clone());
+            }
+            if smaller(&cover_any, &path_str) {
+                cover_any = Some(path_str);
             }
         }
-
-        folders.push(FolderItem {
-            name,
-            path: path.to_string_lossy().to_string(),
-            photo_count: stems.len(),
-            cover_path: cover_compressed.or(cover_any),
-        });
     }
 
-    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(folders)
-}
-
-/// 对图片组并行检测 gain map HDR（仅解析 JPEG 头部段）。
-fn detect_hdr_parallel(groups: &mut [&mut ImageGroup]) {
-    if groups.is_empty() {
-        return;
-    }
-
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(groups.len());
-
-    if num_threads <= 1 {
-        for group in groups.iter_mut() {
-            detect_hdr_one(group);
-        }
-        return;
-    }
-
-    let chunk_size = (groups.len() + num_threads - 1) / num_threads;
-    std::thread::scope(|s| {
-        for chunk in groups.chunks_mut(chunk_size) {
-            s.spawn(move || {
-                for group in chunk {
-                    detect_hdr_one(group);
-                }
-            });
-        }
-    });
-}
-
-/// 检测单个图片组的 JPEG 是否为 gain map HDR。
-fn detect_hdr_one(group: &mut ImageGroup) {
-    if let Some(jpg_path) = group.jpg_path.as_ref() {
-        let path = Path::new(jpg_path);
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if ext == "jpg" || ext == "jpeg" {
-            group.is_hdr = is_hdr_jpeg(path);
-        }
+    FolderItem {
+        name,
+        path: path.to_string_lossy().to_string(),
+        photo_count: stems.len(),
+        cover_path: cover_compressed.or(cover_any),
     }
 }
