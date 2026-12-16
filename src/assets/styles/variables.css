@@ -4,9 +4,7 @@
    ============================================ */
 
 :root {
-  /* --------------------------------------------
-     Semantic Colors - mapped to shadcn theme
-     -------------------------------------------- */
+  /* Semantic Color Aliases */
   --color-bg-primary: var(--background);
   --color-bg-secondary: var(--secondary);
   --color-bg-tertiary: var(--muted);
@@ -14,28 +12,20 @@
 
   --color-text-primary: var(--foreground);
   --color-text-secondary: var(--muted-foreground);
-  --color-text-muted: oklch(from var(--muted-foreground) l c h / 0.7);
 
   --color-border: var(--border);
-  --color-border-light: oklch(from var(--border) l c h / 0.5);
-
-  --color-accent: var(--primary);
-  --color-accent-hover: oklch(from var(--primary) l c h / 0.9);
-  --color-accent-light: var(--accent);
-
+  --color-accent: var(--selection-accent);
   --color-danger: var(--destructive);
-  --color-danger-hover: oklch(from var(--destructive) l c h / 0.9);
 
-  /* Feature-specific Colors */
-  --color-star: oklch(0.769 0.188 70.08);
-  --color-star-empty: oklch(from var(--muted-foreground) l c h / 0.3);
-  --color-badge-bg: var(--primary);
-  --color-badge-text: var(--primary-foreground);
-  --color-overlay: oklch(from var(--foreground) l c h / 0.4);
+  /* Feature-specific Colors (Theme-safe high contrast on photos) */
+  --color-star: #f59e0b;
+  --color-star-empty: rgb(255 255 255 / 0.35);
+  --color-pill-dark: rgb(0 0 0 / 0.68);
+  --color-pill-dark-border: rgb(255 255 255 / 0.14);
+  --color-hdr-bg: rgb(59 130 246 / 0.88);
+  --color-hdr-text: #ffffff;
 
-  /* --------------------------------------------
-     Spacing - shadcn standard scale
-     -------------------------------------------- */
+  /* Spacing Scale */
   --spacing-px: 1px;
   --spacing-0: 0px;
   --spacing-0-5: 0.125rem;
@@ -48,129 +38,71 @@
   --spacing-4: 1rem;
   --spacing-5: 1.25rem;
   --spacing-6: 1.5rem;
-  --spacing-7: 1.75rem;
   --spacing-8: 2rem;
-  --spacing-9: 2.25rem;
-  --spacing-10: 2.5rem;
-  --spacing-11: 2.75rem;
-  --spacing-12: 3rem;
-  --spacing-14: 3.5rem;
-  --spacing-16: 4rem;
-  --spacing-20: 5rem;
-  --spacing-24: 6rem;
-  --spacing-28: 7rem;
-  --spacing-32: 8rem;
-  --spacing-36: 9rem;
-  --spacing-40: 10rem;
-  --spacing-44: 11rem;
-  --spacing-48: 12rem;
-  --spacing-52: 13rem;
-  --spacing-56: 14rem;
-  --spacing-60: 15rem;
-  --spacing-64: 16rem;
-  --spacing-72: 18rem;
-  --spacing-80: 20rem;
-  --spacing-96: 24rem;
 
-  /* Legacy spacing aliases */
+  /* Semantic Spacing Aliases */
   --spacing-xs: var(--spacing-1);
   --spacing-sm: var(--spacing-2);
   --spacing-md: var(--spacing-3);
   --spacing-lg: var(--spacing-4);
   --spacing-xl: var(--spacing-6);
-  --spacing-2xl: var(--spacing-8);
 
-  /* --------------------------------------------
-     Layout Sizes
-     -------------------------------------------- */
-  --thumbnail-size: 130px;
-  /* grid 模式下由 ImageBrowser 按窗口宽度动态覆盖（弹性网格），此处为最大边长 / 回退值 */
+  /* Layout Dimensions */
+  --header-height: 44px;
+  --statusbar-height: 26px;
+  --right-rail-width: 40px;
+  --right-panel-width: 280px;
+  --strip-height: 136px;
+
+  /* Thumbnail Sizing */
+  --thumbnail-size: 92px;
+  /* grid 模式下由 ImageBrowser 按窗口宽度动态覆盖（弹性网格） */
   --thumbnail-size-large: 260px;
-  --right-panel-width: 300px;
-  --splitter-size: 4px;
-  --tree-indent: 1rem;
 
-  /* --------------------------------------------
-     Typography - shadcn standard scale
-     -------------------------------------------- */
+  /* Typography */
   --font-size-xs: 0.75rem;
   --font-size-sm: 0.875rem;
   --font-size-base: 1rem;
   --font-size-lg: 1.125rem;
-  --font-size-xl: 1.25rem;
-  --font-size-2xl: 1.5rem;
-  --font-size-3xl: 1.875rem;
-  --font-size-4xl: 2.25rem;
-  --font-size-5xl: 3rem;
-  --font-size-6xl: 3.75rem;
 
-  /* Line Heights */
   --line-height-none: 1;
   --line-height-tight: 1.25;
-  --line-height-snug: 1.375;
   --line-height-normal: 1.5;
-  --line-height-relaxed: 1.625;
-  --line-height-loose: 2;
 
-  /* Letter Spacing */
-  --letter-spacing-tighter: -0.05em;
-  --letter-spacing-tight: -0.025em;
+  --letter-spacing-tight: -0.02em;
   --letter-spacing-normal: 0em;
-  --letter-spacing-wide: 0.025em;
-  --letter-spacing-wider: 0.05em;
-  --letter-spacing-widest: 0.1em;
+  --letter-spacing-wider: 0.04em;
 
-  /* Font Weights */
-  --font-weight-thin: 100;
-  --font-weight-extralight: 200;
-  --font-weight-light: 300;
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
   --font-weight-bold: 700;
-  --font-weight-extrabold: 800;
-  --font-weight-black: 900;
 
-  /* --------------------------------------------
-     Shadows - modern elevation system
-     -------------------------------------------- */
-  --shadow-2xs: 0 1px rgb(0 0 0 / 0.05);
-  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
-  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
-  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
-  --shadow-2xl: 0 25px 50px -12px rgb(0 0 0 / 0.25);
+  /* Elevation Shadows */
+  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.06);
+  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.12), 0 1px 2px -1px rgb(0 0 0 / 0.08);
+  --shadow-md: 0 4px 10px -2px rgb(0 0 0 / 0.18), 0 2px 4px -2px rgb(0 0 0 / 0.12);
+  --shadow-lg: 0 10px 24px -6px rgb(0 0 0 / 0.28), 0 4px 8px -4px rgb(0 0 0 / 0.16);
 
-  /* Inner Shadows */
-  --shadow-inner: inset 0 2px 4px 0 rgb(0 0 0 / 0.05);
+  /* Transitions */
+  --transition-fast: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-normal: 200ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-slow: 280ms cubic-bezier(0.2, 0, 0, 1);
 
-  /* --------------------------------------------
-     Transitions
-     -------------------------------------------- */
-  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
-  --transition-normal: 200ms cubic-bezier(0.4, 0, 0.2, 1);
-  --transition-slow: 300ms cubic-bezier(0.4, 0, 0.2, 1);
-
-  /* Easing Functions */
-  --ease-linear: linear;
-  --ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --ease-out: cubic-bezier(0, 0, 0.2, 1);
-  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-
-  /* --------------------------------------------
-     Z-Index Scale
-     -------------------------------------------- */
-  --z-hide: -1;
+  /* Z-Index Scale */
   --z-base: 0;
   --z-docked: 10;
   --z-dropdown: 1000;
   --z-sticky: 1100;
-  --z-banner: 1200;
   --z-overlay: 1300;
   --z-modal: 1400;
   --z-popover: 1500;
-  --z-skip-link: 1600;
   --z-toast: 1700;
   --z-tooltip: 1800;
+}
+
+.dark {
+  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.35);
+  --shadow-md: 0 6px 16px -4px rgb(0 0 0 / 0.50);
+  --shadow-lg: 0 14px 32px -8px rgb(0 0 0 / 0.65);
 }

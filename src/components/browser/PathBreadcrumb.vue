@@ -295,24 +295,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="barEl" class="path-bar">
+  <div ref="barEl" class="path-bar" data-tauri-drag-region>
     <button
       v-if="parentPath"
       type="button"
       class="path-nav-btn"
-      title="返回上一级"
+      title="返回上一级 (Backspace)"
       aria-label="返回上一级"
       @click="emit('navigate', parentPath ?? '')"
     >
-      <ChevronLeft class="h-4 w-4" />
+      <ChevronLeft class="h-4 w-4" aria-hidden="true" />
     </button>
 
     <template v-if="layout.visible.length">
-      <span class="path-machine" title="此电脑">
-        <Monitor class="h-4 w-4" />
+      <span class="path-machine" title="此电脑" data-tauri-drag-region>
+        <Monitor class="h-3.5 w-3.5" aria-hidden="true" />
         <span>此电脑</span>
       </span>
-      <ChevronRight class="path-sep" />
+      <ChevronRight class="path-sep" aria-hidden="true" />
 
       <!-- 首段（盘符 / 文件系统根）恒可见 -->
       <button
@@ -364,7 +364,8 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <span v-else class="path-placeholder">未打开目录</span>
+    <span v-else class="path-placeholder" data-tauri-drag-region>未打开目录</span>
+    <div class="path-drag-spacer" data-tauri-drag-region />
   </div>
 
   <Teleport to="body">
@@ -438,31 +439,40 @@ onBeforeUnmount(() => {
   margin-right: 2px;
   flex-shrink: 0;
   border: none;
-  border-radius: calc(var(--radius) - 4px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--foreground);
   cursor: pointer;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: background var(--transition-fast);
 }
 
 .path-nav-btn:hover {
   background: var(--accent);
 }
 
+.path-drag-spacer {
+  flex: 1 1 auto;
+  min-width: 12px;
+  height: 100%;
+}
+
 .path-machine {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
 }
 
 .path-sep {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
   color: var(--muted-foreground);
-  opacity: 0.65;
+  opacity: 0.55;
 }
 
 .path-crumb {
@@ -470,14 +480,17 @@ onBeforeUnmount(() => {
   max-width: 240px;
   padding: 4px 6px;
   border: none;
-  border-radius: calc(var(--radius) - 4px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
 .path-crumb:hover {
@@ -498,7 +511,7 @@ onBeforeUnmount(() => {
   height: 5px;
   margin-right: 5px;
   border-radius: 50%;
-  background: var(--primary);
+  background: var(--selection-accent);
   vertical-align: middle;
 }
 
@@ -521,12 +534,15 @@ onBeforeUnmount(() => {
   height: 24px;
   padding: 0 5px;
   border: none;
-  border-radius: calc(var(--radius) - 4px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   line-height: 1;
   cursor: pointer;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
 .path-ellipsis:hover,
@@ -537,7 +553,7 @@ onBeforeUnmount(() => {
 
 .path-placeholder {
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
 }
 
 /* 折叠层级下拉 */
@@ -548,8 +564,8 @@ onBeforeUnmount(() => {
   max-height: 340px;
   overflow-y: auto;
   padding: var(--spacing-xs);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
   background: var(--popover);
   color: var(--popover-foreground);
   box-shadow: var(--shadow-lg);

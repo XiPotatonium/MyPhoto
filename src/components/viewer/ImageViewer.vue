@@ -1,40 +1,49 @@
 <script setup lang="ts">
 import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
-import { ImageOff, Loader2, ZoomIn, ZoomOut } from 'lucide-vue-next'
-import { Button } from '@/components/ui/button'
-import { ButtonGroup } from '@/components/ui/button-group'
+import { ChevronLeft, ChevronRight, ImageOff, Loader2, Maximize2, ZoomIn, ZoomOut } from 'lucide-vue-next'
 import type { ImageGroup } from '../../types/image'
 import { buildPhotoUrl } from '../../utils/mediaUrl'
 
 const props = withDefaults(defineProps<{
   image: ImageGroup | null
-  format: 'jpg' | 'raw'
+  /** 当前展示的具体文件路径（支持同组 JPG / RAW / TIF / DNG / PNG / BMP 任意切换） */
+  filePath?: string | null
   /** 仅在 view 模式下激活加载，避免 browse 模式单击缩略图时白白解码几十 MB 原图 */
   active?: boolean
-  /** 相邻图片路径，用于切图后静默预加载前后两张 */
-  prefetchPaths?: string[]
+  /** 同组其余格式 + 相邻图片的完整 photo:// URL，用于静默预加载 */
+  prefetchUrls?: string[]
+  canPrev?: boolean
+  canNext?: boolean
 }>(), {
+  filePath: null,
   active: true,
-  prefetchPaths: () => [],
+  prefetchUrls: () => [],
+  canPrev: false,
+  canNext: false,
 })
+
+const emit = defineEmits<{
+  navigate: [direction: -1 | 1]
+}>()
 
 const viewportRef = ref<HTMLDivElement>()
 const imgRef = ref<HTMLImageElement>()
 
 const imageUrl = ref<string | null>(null)
 const loading = ref(false)
+const isSwapping = ref(false)
+let loadingTimer: number | null = null
+let swapRaf: number | null = null
 
-// 图片固有尺寸（原始像素）
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
-// 视口尺寸
 const viewportWidth = ref(0)
 const viewportHeight = ref(0)
 
 // 相对于原始像素的缩放比例（1.0 = 1:1 原始像素）
 const pixelScale = ref(1)
-const MAX_PIXEL_SCALE = 2
-const ZOOM_STEP = 0.15
+const MAX_PIXEL_SCALE = 4
+const ZOOM_STEP = 0.18
 
 const translateX = ref(0)
 const translateY = ref(0)
@@ -46,7 +55,6 @@ const dragStartY = ref(0)
 const dragStartTranslateX = ref(0)
 const dragStartTranslateY = ref(0)
 
-// 适应窗口的缩放比例
 const fitScale = computed(() => {
   if (
     naturalWidth.value === 0 || naturalHeight.value === 0 ||
@@ -58,12 +66,11 @@ const fitScale = computed(() => {
 })
 
 const minPixelScale = computed(() => fitScale.value)
-
 const scalePercent = computed(() => Math.round(pixelScale.value * 100) + '%')
 const canZoomIn = computed(() => pixelScale.value < MAX_PIXEL_SCALE - 0.001)
 const canZoomOut = computed(() => pixelScale.value > minPixelScale.value + 0.001)
+const isAtOneToOne = computed(() => Math.abs(pixelScale.value - 1) < 0.01)
 
-// 是否可以拖拽：图片缩放后实际尺寸超过视口时才可拖拽
 const isPanEnabled = computed(() => {
   if (naturalWidth.value === 0 || viewportWidth.value === 0) return false
   const imgW = naturalWidth.value * pixelScale.value
@@ -125,11 +132,28 @@ function zoomOut() {
   applyZoom(pixelScale.value / (1 + ZOOM_STEP))
 }
 
+function toggleOneToOne(anchorX = 0, anchorY = 0) {
+  if (naturalWidth.value === 0) return
+  if (isZoomed.value) {
+    resetTransform()
+  } else {
+    const target = fitScale.value < 0.99 ? 1 : 2
+    applyZoom(target, anchorX, anchorY)
+  }
+}
+
+function onViewportDblClick(e: MouseEvent) {
+  if (!viewportRef.value || naturalWidth.value === 0) return
+  const rect = viewportRef.value.getBoundingClientRect()
+  const anchorX = e.clientX - rect.left - rect.width / 2
+  const anchorY = e.clientY - rect.top - rect.height / 2
+  toggleOneToOne(anchorX, anchorY)
+}
+
 function onWheel(e: WheelEvent) {
   e.preventDefault()
   if (!viewportRef.value || naturalWidth.value === 0) return
 
-  // 以鼠标光标为中心缩放
   const rect = viewportRef.value.getBoundingClientRect()
   const anchorX = e.clientX - rect.left - rect.width / 2
   const anchorY = e.clientY - rect.top - rect.height / 2
@@ -146,7 +170,7 @@ function onWheel(e: WheelEvent) {
 }
 
 function onMouseDown(e: MouseEvent) {
-  if (!isPanEnabled.value) return
+  if (e.button !== 0 || !isPanEnabled.value) return
   isDragging.value = true
   dragStartX.value = e.clientX
   dragStartY.value = e.clientY
@@ -185,26 +209,26 @@ onMounted(() => {
 onUnmounted(() => {
   resizeObserver?.disconnect()
   if (wheelZoomTimer !== null) window.clearTimeout(wheelZoomTimer)
+  if (loadingTimer !== null) window.clearTimeout(loadingTimer)
+  if (swapRaf !== null) window.cancelAnimationFrame(swapRaf)
   imageUrl.value = null
 })
 
 let loadSeq = 0
-// 保持相邻图预解码引用，防止被 GC 过早回收
 let prefetchedImages: HTMLImageElement[] = []
 
 function triggerPrefetch() {
   for (const prev of prefetchedImages) {
     prev.src = ''
   }
-  if (!props.active || !props.prefetchPaths.length) {
+  if (!props.active || !props.prefetchUrls.length) {
     prefetchedImages = []
     return
   }
-  prefetchedImages = props.prefetchPaths.slice(0, 2).map((path) => {
+  prefetchedImages = props.prefetchUrls.slice(0, 3).map((url) => {
     const img = new Image()
     img.decoding = 'async'
-    const url = buildPhotoUrl(path)
-    if (url) img.src = url
+    img.src = url
     return img
   })
 }
@@ -217,8 +241,16 @@ function resetImageState() {
   translateY.value = 0
 }
 
+function clearLoadingTimer() {
+  if (loadingTimer !== null) {
+    window.clearTimeout(loadingTimer)
+    loadingTimer = null
+  }
+}
+
 async function loadImage() {
   const seq = ++loadSeq
+  clearLoadingTimer()
 
   if (!props.active) {
     loading.value = false
@@ -227,28 +259,39 @@ async function loadImage() {
 
   if (!props.image) {
     imageUrl.value = null
+    loading.value = false
     resetImageState()
     return
   }
 
-  const preferred = props.format === 'jpg' ? props.image.jpgPath : props.image.rawPath
-  const filePath = preferred || props.image.jpgPath || props.image.rawPath
-  if (!filePath) {
+  const targetPath = props.filePath || props.image.jpgPath || props.image.rawPath
+  if (!targetPath) {
     imageUrl.value = null
+    loading.value = false
     resetImageState()
     return
   }
 
-  const url = buildPhotoUrl(filePath, props.image.modifiedTime)
+  const url = buildPhotoUrl(targetPath, props.image.modifiedTime)
   if (!url) {
     imageUrl.value = null
+    loading.value = false
     resetImageState()
     return
   }
 
-  loading.value = true
+  // 已有画面时保留旧图不动，仅在解码超过 150ms 时再浮显轻量加载提示，避免每切一张就闪屏/闪转圈
+  const hasExistingImage = imageUrl.value !== null
+  if (hasExistingImage) {
+    loading.value = false
+    loadingTimer = window.setTimeout(() => {
+      if (seq === loadSeq) loading.value = true
+    }, 150)
+  } else {
+    loading.value = true
+  }
+
   try {
-    // 预解码：直接通过 photo:// 二进制协议加载，零 ArrayBuffer/Blob 拷贝
     const probe = new Image()
     probe.src = url
     try {
@@ -257,7 +300,10 @@ async function loadImage() {
       // 预解码失败时交由 <img> load 事件兜底
     }
     if (seq !== loadSeq) return
+    clearLoadingTimer()
 
+    // 切图瞬间关闭 transform 过渡一帧，避免不同分辨率图片的 fitScale 变化产生缩放跳动
+    isSwapping.value = true
     naturalWidth.value = probe.naturalWidth
     naturalHeight.value = probe.naturalHeight
     updateViewportSize()
@@ -265,22 +311,37 @@ async function loadImage() {
     translateX.value = 0
     translateY.value = 0
     imageUrl.value = url
+    loading.value = false
+
+    if (swapRaf !== null) window.cancelAnimationFrame(swapRaf)
+    swapRaf = window.requestAnimationFrame(() => {
+      isSwapping.value = false
+      swapRaf = null
+    })
+
     triggerPrefetch()
   } catch (e) {
     if (seq !== loadSeq) return
+    clearLoadingTimer()
     console.error('Failed to load image:', e)
     imageUrl.value = null
+    loading.value = false
     resetImageState()
-  } finally {
-    if (seq === loadSeq) loading.value = false
   }
 }
 
 watch(
-  () => [props.active, props.image?.baseName, props.image?.jpgPath, props.image?.rawPath, props.image?.modifiedTime, props.format],
+  () => [props.active, props.filePath, props.image?.baseName, props.image?.modifiedTime],
   loadImage,
   { immediate: true },
 )
+
+defineExpose({
+  zoomIn,
+  zoomOut,
+  resetTransform,
+  toggleOneToOne,
+})
 </script>
 
 <template>
@@ -293,57 +354,88 @@ watch(
     @mouseup="onMouseUp"
     @mouseleave="onMouseLeave"
   >
-    <!-- 缩放控件 -->
-    <div v-if="image && !loading && imageUrl" class="viewer-zoom-controls">
-      <ButtonGroup class="viewer-zoom-controls-group">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          :disabled="!canZoomOut"
-          @click="zoomOut"
-          title="缩小"
-        >
-          <ZoomOut class="h-4 w-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          class="viewer-scale-btn"
-          :class="{ 'viewer-scale-active': isZoomed }"
-          @click="resetTransform"
-          title="恢复初始状态"
-        >
-          <span class="viewer-scale-text">{{ scalePercent }}</span>
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          :disabled="!canZoomIn"
-          @click="zoomIn"
-          title="放大"
-        >
-          <ZoomIn class="h-4 w-4" />
-        </Button>
-      </ButtonGroup>
+    <!-- 顶部轻量磨砂缩放胶囊 -->
+    <div v-if="image && imageUrl" class="viewer-zoom-controls" @mousedown.stop>
+      <button
+        type="button"
+        class="zoom-btn"
+        :disabled="!canZoomOut"
+        title="缩小 (-)"
+        aria-label="缩小"
+        @click="zoomOut"
+      >
+        <ZoomOut class="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="zoom-scale-btn tabular-nums"
+        :class="isZoomed && 'zoom-scale-btn--active'"
+        title="适应窗口 (0)"
+        aria-label="适应窗口"
+        @click="resetTransform"
+      >
+        {{ scalePercent }}
+      </button>
+      <button
+        type="button"
+        class="zoom-btn"
+        :disabled="!canZoomIn"
+        title="放大 (+)"
+        aria-label="放大"
+        @click="zoomIn"
+      >
+        <ZoomIn class="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <span class="zoom-divider" aria-hidden="true" />
+      <button
+        type="button"
+        class="zoom-ratio-btn"
+        :class="isAtOneToOne && 'zoom-ratio-btn--active'"
+        title="切换 1:1 原始像素 / 适应窗口 (双击图片)"
+        aria-label="切换 1:1 与适应窗口"
+        @click="toggleOneToOne()"
+      >
+        <Maximize2 v-if="isZoomed" class="h-3.5 w-3.5" aria-hidden="true" />
+        <span v-else>1:1</span>
+      </button>
     </div>
 
-    <div ref="viewportRef" class="viewer-viewport">
+    <!-- 左右柔和翻页按钮 -->
+    <button
+      v-if="image && canPrev"
+      type="button"
+      class="nav-arrow nav-arrow--left"
+      title="上一张 (←)"
+      aria-label="上一张"
+      @mousedown.stop
+      @click.stop="emit('navigate', -1)"
+    >
+      <ChevronLeft class="h-5 w-5" aria-hidden="true" />
+    </button>
+    <button
+      v-if="image && canNext"
+      type="button"
+      class="nav-arrow nav-arrow--right"
+      title="下一张 (→)"
+      aria-label="下一张"
+      @mousedown.stop
+      @click.stop="emit('navigate', 1)"
+    >
+      <ChevronRight class="h-5 w-5" aria-hidden="true" />
+    </button>
+
+    <div ref="viewportRef" class="viewer-viewport" @dblclick="onViewportDblClick">
       <template v-if="!image">
         <div class="viewer-empty-state">
-          <ImageOff class="h-16 w-16 text-muted-foreground/30" />
+          <ImageOff class="h-14 w-14 opacity-30" aria-hidden="true" />
           <p>选择图像以预览</p>
-        </div>
-      </template>
-      <template v-else-if="loading">
-        <div class="viewer-loading">
-          <Loader2 class="h-10 w-10 animate-spin text-muted-foreground" />
-          <span>加载图像...</span>
         </div>
       </template>
       <template v-else-if="imageUrl">
         <img
           ref="imgRef"
           :src="imageUrl"
+          :alt="image.baseName"
           class="viewer-img"
           draggable="false"
           :style="{
@@ -352,15 +444,26 @@ watch(
             maxWidth: 'none',
             maxHeight: 'none',
             transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${pixelScale})`,
-            transition: isDragging || isWheelZooming ? 'none' : 'transform 150ms ease-out',
+            transition: isDragging || isWheelZooming || isSwapping ? 'none' : 'transform 150ms ease-out',
             cursor: isPanEnabled ? (isDragging ? 'grabbing' : 'grab') : 'default',
           }"
           @load="onImageLoad"
         />
+        <!-- 仅当新图解码超过 150ms（例如冷解码大图 TIF）时才浮现轻量指示器，不卸载当前画面 -->
+        <div v-if="loading" class="viewer-loading-pill" role="status" aria-live="polite">
+          <Loader2 class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <span>加载中…</span>
+        </div>
+      </template>
+      <template v-else-if="loading">
+        <div class="viewer-loading">
+          <Loader2 class="h-9 w-9 animate-spin" aria-hidden="true" />
+          <span>加载图像…</span>
+        </div>
       </template>
       <template v-else>
         <div class="viewer-empty-state">
-          <ImageOff class="h-16 w-16 text-muted-foreground/30" />
+          <ImageOff class="h-14 w-14 opacity-30" aria-hidden="true" />
           <p>无法加载图像</p>
         </div>
       </template>
@@ -379,51 +482,128 @@ watch(
 
 .viewer-zoom-controls {
   position: absolute;
-  top: var(--spacing-4);
-  right: var(--spacing-4);
+  top: 12px;
+  right: 12px;
   z-index: var(--z-docked);
-  opacity: 0.85;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-lg);
+  background: rgb(20 20 20 / 0.78);
+  border: 1px solid rgb(255 255 255 / 0.12);
+  color: #f4f4f5;
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-md);
+  opacity: 0.78;
   transition: opacity var(--transition-fast);
 }
 
-.viewer-zoom-controls:hover {
+.viewer-zoom-controls:hover,
+.viewer-zoom-controls:focus-within {
   opacity: 1;
 }
 
-.viewer-zoom-controls-group {
-  background: var(--card);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-md);
-  border-radius: var(--radius);
-  padding: var(--spacing-1);
-  gap: var(--spacing-0-5);
-}
-
-.viewer-scale-btn {
-  min-width: 3.5rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.viewer-scale-text {
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-medium);
-  color: var(--muted-foreground);
-}
-
-.viewer-scale-active .viewer-scale-text {
-  color: var(--primary);
-}
-
-.viewer-empty-state {
-  display: flex;
-  flex-direction: column;
+.zoom-btn,
+.zoom-ratio-btn {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--spacing-md);
-  color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
+.zoom-btn:hover:not(:disabled),
+.zoom-ratio-btn:hover {
+  background: rgb(255 255 255 / 0.12);
+  color: #ffffff;
+}
+
+.zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.zoom-scale-btn {
+  min-width: 46px;
+  height: 26px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: #d4d4d8;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.zoom-scale-btn:hover {
+  background: rgb(255 255 255 / 0.12);
+  color: #ffffff;
+}
+
+.zoom-scale-btn--active,
+.zoom-ratio-btn--active {
+  color: #60a5fa;
+}
+
+.zoom-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.nav-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: var(--z-docked);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 0.12);
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.45);
+  color: #f4f4f5;
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--transition-fast), background var(--transition-fast);
+}
+
+.image-viewer:hover .nav-arrow,
+.nav-arrow:focus-visible {
+  opacity: 0.82;
+}
+
+.nav-arrow:hover {
+  opacity: 1 !important;
+  background: rgb(0 0 0 / 0.72);
+}
+
+.nav-arrow--left {
+  left: 14px;
+}
+
+.nav-arrow--right {
+  right: 14px;
+}
+
+.viewer-empty-state,
 .viewer-loading {
   display: flex;
   flex-direction: column;
@@ -432,6 +612,25 @@ watch(
   gap: var(--spacing-md);
   color: var(--muted-foreground);
   font-size: var(--font-size-sm);
+}
+
+.viewer-loading-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-docked);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgb(20 20 20 / 0.78);
+  border: 1px solid rgb(255 255 255 / 0.12);
+  color: #f4f4f5;
+  font-size: 11px;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
 }
 
 .viewer-viewport {

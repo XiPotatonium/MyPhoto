@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { AlertTriangle, Check, Loader2 } from 'lucide-vue-next'
+import { AlertTriangle, Check, Info, Loader2, X } from 'lucide-vue-next'
 import { useAppState } from '../../stores/appState'
 import type { TaskProgress, TaskProgressPayload } from '../../types/task'
 
-// 0.3.4：左上角任务进度浮层。
-// 后端批量任务（HDR 转换 / EXIF 写入）每完成一项推送 task-progress 事件，
-// 这里统一更新 appState.tasks；全部完成后停留约 1.8s 自动收起。
+// 右下角任务进度与轻量通知浮层（不遮挡网格首图与右侧工具轨）：
+// - 成功完成的任务在 2.2s 后自动收起；
+// - 存在失败的任务及 error 通知持久保留，供用户查看失败详情后手动关闭。
 const appState = useAppState()
-const timers = new Map<string, number>()
+const taskTimers = new Map<string, number>()
+const noticeTimers = new Map<string, number>()
 let unlisten: UnlistenFn | null = null
 let disposed = false
 
@@ -22,19 +23,41 @@ watch(
   () => appState.state.tasks,
   (tasks) => {
     for (const task of tasks) {
-      if (task.done && !timers.has(task.id)) {
+      // 仅对「全部成功」的任务设置自动收起；有失败则持久保留
+      if (task.done && task.failed === 0 && !taskTimers.has(task.id)) {
         const timer = window.setTimeout(() => {
-          timers.delete(task.id)
+          taskTimers.delete(task.id)
           appState.removeTask(task.id)
-        }, 1800)
-        timers.set(task.id, timer)
+        }, 2200)
+        taskTimers.set(task.id, timer)
       }
     }
-    // 任务被外部移除（例如手动清理）时同步清掉定时器
-    for (const [id, timer] of timers) {
+    for (const [id, timer] of taskTimers) {
       if (!tasks.some(task => task.id === id)) {
         window.clearTimeout(timer)
-        timers.delete(id)
+        taskTimers.delete(id)
+      }
+    }
+  },
+  { deep: true, immediate: true },
+)
+
+watch(
+  () => appState.state.notices,
+  (notices) => {
+    for (const notice of notices) {
+      if (notice.level !== 'error' && !noticeTimers.has(notice.id)) {
+        const timer = window.setTimeout(() => {
+          noticeTimers.delete(notice.id)
+          appState.removeNotice(notice.id)
+        }, 3500)
+        noticeTimers.set(notice.id, timer)
+      }
+    }
+    for (const [id, timer] of noticeTimers) {
+      if (!notices.some(notice => notice.id === id)) {
+        window.clearTimeout(timer)
+        noticeTimers.delete(id)
       }
     }
   },
@@ -58,7 +81,6 @@ onMounted(async () => {
       unlisten = stop
     }
   } catch (e) {
-    // 非 Tauri 环境（例如直接用浏览器打开 Vite 页面）没有事件系统，忽略即可
     console.warn('task-progress listener unavailable:', e)
   }
 })
@@ -67,46 +89,98 @@ onUnmounted(() => {
   disposed = true
   unlisten?.()
   unlisten = null
-  for (const timer of timers.values()) window.clearTimeout(timer)
-  timers.clear()
+  for (const timer of taskTimers.values()) window.clearTimeout(timer)
+  for (const timer of noticeTimers.values()) window.clearTimeout(timer)
+  taskTimers.clear()
+  noticeTimers.clear()
 })
 </script>
 
 <template>
-  <div class="task-stack" aria-live="polite">
-    <TransitionGroup name="task">
+  <div
+    class="toast-stack"
+    :class="appState.state.activeRightPanel && 'toast-stack--shifted'"
+    aria-live="polite"
+  >
+    <!-- 轻量通知（替代原生 alert） -->
+    <TransitionGroup name="toast">
+      <div
+        v-for="notice in appState.state.notices"
+        :key="notice.id"
+        :role="notice.level === 'error' ? 'alert' : 'status'"
+        class="toast-card"
+        :class="`toast-card--${notice.level}`"
+      >
+        <div class="toast-head">
+          <span class="toast-icon">
+            <AlertTriangle v-if="notice.level === 'error'" class="h-3.5 w-3.5" aria-hidden="true" />
+            <Check v-else-if="notice.level === 'success'" class="h-3.5 w-3.5" aria-hidden="true" />
+            <Info v-else class="h-3.5 w-3.5" aria-hidden="true" />
+          </span>
+          <span class="toast-title">{{ notice.title }}</span>
+          <button
+            type="button"
+            class="toast-close"
+            title="关闭"
+            aria-label="关闭通知"
+            @click="appState.removeNotice(notice.id)"
+          >
+            <X class="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+        <p v-if="notice.detail" class="toast-detail">{{ notice.detail }}</p>
+      </div>
+    </TransitionGroup>
+
+    <!-- 后台批量任务进度 -->
+    <TransitionGroup name="toast">
       <div
         v-for="task in appState.state.tasks"
         :key="task.id"
-        class="task-card"
+        :role="task.done && task.failed > 0 ? 'alert' : 'status'"
+        class="toast-card"
         :class="{
-          'task-card--done': task.done,
-          'task-card--failed': task.done && task.failed > 0,
+          'toast-card--done': task.done && task.failed === 0,
+          'toast-card--error': task.done && task.failed > 0,
         }"
       >
-        <div class="task-head">
-          <span class="task-icon">
-            <Check v-if="task.done && task.failed === 0" class="h-4 w-4" />
-            <AlertTriangle v-else-if="task.done" class="h-4 w-4" />
-            <Loader2 v-else class="h-4 w-4 animate-spin" />
+        <div class="toast-head">
+          <span class="toast-icon">
+            <Check v-if="task.done && task.failed === 0" class="h-3.5 w-3.5" aria-hidden="true" />
+            <AlertTriangle v-else-if="task.done" class="h-3.5 w-3.5" aria-hidden="true" />
+            <Loader2 v-else class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
           </span>
-          <span class="task-title">{{ task.title }}</span>
-          <span class="task-count">{{ task.processed }}/{{ task.total }}</span>
+          <span class="toast-title">{{ task.title }}</span>
+          <span class="toast-count tabular-nums">{{ task.processed }}/{{ task.total }}</span>
+          <button
+            v-if="task.done"
+            type="button"
+            class="toast-close"
+            title="关闭"
+            aria-label="关闭任务提示"
+            @click="appState.removeTask(task.id)"
+          >
+            <X class="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
 
-        <div class="task-file" :title="task.current ?? ''">
+        <div class="toast-file" :title="task.current ?? ''">
           <template v-if="task.done">
-            {{ task.failed > 0 ? `完成，${task.failed} 张失败` : '全部完成' }}
+            {{ task.failed > 0 ? `完成，但有 ${task.failed} 项失败` : '全部完成' }}
           </template>
           <template v-else>
             {{ task.current ? `正在处理 ${task.current}` : '准备中…' }}
           </template>
         </div>
 
-        <div class="task-bar">
+        <ul v-if="task.done && task.errorDetails?.length" class="toast-errors">
+          <li v-for="(line, idx) in task.errorDetails" :key="idx">{{ line }}</li>
+        </ul>
+
+        <div class="toast-bar">
           <div
-            class="task-bar-fill"
-            :class="{ 'task-bar-fill--done': task.done, 'task-bar-fill--failed': task.done && task.failed > 0 }"
+            class="toast-bar-fill"
+            :class="{ 'toast-bar-fill--failed': task.done && task.failed > 0 }"
             :style="{ width: progressPercent(task) + '%' }"
           />
         </div>
@@ -116,41 +190,45 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.task-stack {
+.toast-stack {
   position: absolute;
-  top: 98px;
-  left: 12px;
+  bottom: calc(var(--statusbar-height) + 12px);
+  right: calc(var(--right-rail-width) + 12px);
   z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: 320px;
+  width: 336px;
+  max-width: calc(100vw - 80px);
   pointer-events: none;
+  transition: right 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.task-card {
+.toast-stack--shifted {
+  right: calc(var(--right-rail-width) + var(--right-panel-width) + 12px);
+}
+
+.toast-card {
   pointer-events: auto;
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
   background: var(--popover);
   color: var(--popover-foreground);
-  box-shadow: 0 6px 16px -6px rgb(0 0 0 / 0.22),
-              0 2px 6px -2px rgb(0 0 0 / 0.10);
+  box-shadow: var(--shadow-lg);
 }
 
-:global(html.dark) .task-card {
-  box-shadow: 0 8px 20px -6px rgb(0 0 0 / 0.60),
-              0 2px 8px -2px rgb(0 0 0 / 0.40);
+.toast-card--error {
+  border-color: var(--destructive);
 }
 
-.task-head {
+.toast-head {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.task-icon {
+.toast-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -158,81 +236,105 @@ onUnmounted(() => {
   height: 20px;
   flex-shrink: 0;
   border-radius: 50%;
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--selection-accent);
+  color: #ffffff;
 }
 
-.task-card--done .task-icon {
-  background: var(--primary);
-}
-
-.task-card--failed .task-icon {
+.toast-card--error .toast-icon {
   background: var(--destructive);
-  color: #fff;
+  color: var(--destructive-foreground);
 }
 
-.task-title {
+.toast-title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   font-weight: var(--font-weight-semibold);
 }
 
-.task-count {
+.toast-count {
   flex-shrink: 0;
-  font-size: var(--font-size-xs);
-  font-variant-numeric: tabular-nums;
+  font-size: 11px;
   color: var(--muted-foreground);
 }
 
-.task-file {
+.toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.toast-close:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.toast-file,
+.toast-detail {
   margin-top: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--font-size-xs);
+  font-size: 11px;
+  line-height: 1.45;
   color: var(--muted-foreground);
+  overflow-wrap: anywhere;
 }
 
-.task-card--failed .task-file {
+.toast-card--error .toast-file {
   color: var(--destructive);
 }
 
-.task-bar {
+.toast-errors {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--destructive-soft);
+  color: var(--destructive);
+  font-size: 11px;
+  line-height: 1.45;
+  list-style: none;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.toast-bar {
   margin-top: 8px;
-  height: 4px;
+  height: 3px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--muted);
 }
 
-.task-bar-fill {
+.toast-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--primary);
-  transition: width 220ms cubic-bezier(0.4, 0, 0.2, 1);
+  background: var(--selection-accent);
+  transition: width 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.task-bar-fill--done {
-  background: var(--primary);
-}
-
-.task-bar-fill--failed {
+.toast-bar-fill--failed {
   background: var(--destructive);
 }
 
-/* 浮层进出场 */
-.task-enter-active,
-.task-leave-active {
-  transition: opacity 180ms ease, transform 180ms ease;
+.toast-enter-active,
+.toast-leave-active {
+  transition: opacity 160ms ease, transform 160ms ease;
 }
 
-.task-enter-from,
-.task-leave-to {
+.toast-enter-from,
+.toast-leave-to {
   opacity: 0;
-  transform: translateY(-6px);
+  transform: translateY(6px);
 }
 </style>

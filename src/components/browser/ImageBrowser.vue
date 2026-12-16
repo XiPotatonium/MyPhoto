@@ -2,7 +2,7 @@
 import { ref, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { FolderOpen, Image, RefreshCw, ChevronUp } from 'lucide-vue-next'
+import { FileEdit, FolderOpen, Image, RefreshCw, Sparkles, Trash2 } from 'lucide-vue-next'
 import type { ImageGroup, SortField, SortOrder, ExifBatchEvent } from '../../types/image'
 import type { ExifWriteRequest, ExifWriteResult } from '../../types/exif'
 import type { HdrConvertResult, HdrPlan } from '../../types/hdr'
@@ -12,15 +12,15 @@ import type {
   FolderItem,
 } from '../../types/folder'
 import { folderKey } from '../../types/folder'
-import { buildThumbnailUrl } from '../../utils/mediaUrl'
+import { buildPhotoUrl, buildThumbnailUrl } from '../../utils/mediaUrl'
 import ImageThumbnail from './ImageThumbnail.vue'
 import FolderThumbnail from './FolderThumbnail.vue'
 import ContextMenu from '../common/ContextMenu.vue'
 import ExifDialog from '../common/ExifDialog.vue'
 import HdrConvertDialog from '../common/HdrConvertDialog.vue'
-import { useContextMenu } from '../../composables/useContextMenu'
+import { useContextMenu, type MenuItemDef } from '../../composables/useContextMenu'
 import { RecycleScroller } from 'vue-virtual-scroller'
-import { useAppState } from '../../stores/appState'
+import { formatExtLabel, getOrderedGroupPaths, useAppState } from '../../stores/appState'
 
 const appState = useAppState()
 
@@ -92,28 +92,22 @@ const props = withDefaults(defineProps<{
   sortField: SortField
   sortOrder: SortOrder
   mode?: 'grid' | 'strip'
+  activeFilePath?: string | null
 }>(), {
   mode: 'grid',
+  activeFilePath: null,
 })
 
 const emit = defineEmits<{
   'image-selected': [image: ImageGroup]
+  'file-selected': [image: ImageGroup, filePath: string]
   'image-dblclick': [image: ImageGroup]
-  // 0.3.0：缩略图右下角 i 按钮，交由 App 决定展开右侧详情面板
-  'info-requested': [image: ImageGroup]
   // 双击文件夹 / 点击面包屑：由 App 切换当前目录
   'folder-open': [path: string]
   // 空状态里的「打开目录」按钮
   'open-folder-requested': []
   'delete-requested': []
-  'collapse-up': []
 }>()
-
-// 详情面板已展开且正在展示这张图时，让它的 i 按钮常显高亮
-function isInfoActive(img: ImageGroup): boolean {
-  return appState.state.infoPanelVisible
-    && appState.state.currentImage?.baseName === img.baseName
-}
 
 const rawImages = ref<ImageGroup[]>([])
 // 0.3.0：当前目录的直属子文件夹，与图片一起渲染在网格里
@@ -239,9 +233,10 @@ const gridMetrics = computed(() => {
   return { columns, thumbSize }
 })
 
-// 当前模式下的缩略图边长：grid 弹性、strip 固定 130
+// 当前模式下的缩略图边长：grid 弹性、strip 紧凑 92px
+const STRIP_THUMB_SIZE = 92
 const currentThumbnailSize = computed(() => (
-  props.mode === 'grid' ? gridMetrics.value.thumbSize : 130
+  props.mode === 'grid' ? gridMetrics.value.thumbSize : STRIP_THUMB_SIZE
 ))
 
 // 每行显示的条目数（行分组、键盘导航、框选定位都基于它）
@@ -294,8 +289,116 @@ const imageRows = computed(() => {
   return rows
 })
 
-// strip 模式同样展示文件夹（单击无反应、双击进入并切回浏览视图）
-const stripItems = computed(() => entries.value.map((entry, i) => toCell(entry, i)))
+interface StripCell {
+  key: string
+  kind: 'folder' | 'image' | 'image-variant'
+  folder: FolderItem | null
+  image: ImageGroup | null
+  globalIndex: number
+  filePath: string | null
+  variantLabel: string | null
+  variantTitle: string | null
+  groupPos: 'start' | 'middle' | 'end' | null
+  stackedHint: boolean
+}
+
+// Strip 模式：选中包含多文件的图片组时，在胶片条中将其各文件（JPG / RAW / TIF 等）向右原地展开，
+// 直接在胶片条内点击切换大图所展示的文件，无需到右侧信息栏切换。
+const stripItems = computed<StripCell[]>(() => {
+  const list: StripCell[] = []
+  entries.value.forEach((entry, i) => {
+    if (entry.kind === 'folder') {
+      list.push({
+        key: entry.key,
+        kind: 'folder',
+        folder: entry.folder,
+        image: null,
+        globalIndex: i,
+        filePath: null,
+        variantLabel: null,
+        variantTitle: null,
+        groupPos: null,
+        stackedHint: false,
+      })
+      return
+    }
+
+    const orderedPaths = getOrderedGroupPaths(entry.image)
+    const shouldExpand = props.mode === 'strip' && i === selectedIndex.value && orderedPaths.length > 1
+
+    if (shouldExpand) {
+      orderedPaths.forEach((path, idx) => {
+        const groupPos: 'start' | 'middle' | 'end' =
+          idx === 0 ? 'start' : idx === orderedPaths.length - 1 ? 'end' : 'middle'
+        list.push({
+          // 首张沿用 entry.key，避免从折叠切到展开时被 Vue 销毁重建闪一下
+          key: idx === 0 ? entry.key : `${entry.key}::${path}`,
+          kind: 'image-variant',
+          folder: null,
+          image: entry.image,
+          globalIndex: i,
+          filePath: path,
+          variantLabel: formatExtLabel(path),
+          variantTitle: fileNameOfPath(path),
+          groupPos,
+          stackedHint: false,
+        })
+      })
+    } else {
+      list.push({
+        key: entry.key,
+        kind: 'image',
+        folder: null,
+        image: entry.image,
+        globalIndex: i,
+        filePath: entry.image.jpgPath || orderedPaths[0] || entry.image.rawPath || null,
+        variantLabel: null,
+        variantTitle: null,
+        groupPos: null,
+        stackedHint: orderedPaths.length > 1,
+      })
+    }
+  })
+  return list
+})
+
+function getStripThumbUrl(item: StripCell): string | null {
+  if (!item.image || !item.filePath) return null
+  return buildThumbnailUrl(item.filePath, thumbRevisions.value[item.image.baseName] ?? item.image.modifiedTime)
+}
+
+function isStripItemSelected(item: StripCell): boolean {
+  if (item.kind === 'image-variant') {
+    if (!item.filePath) return false
+    if (props.activeFilePath) return item.filePath === props.activeFilePath
+    return item.groupPos === 'start'
+  }
+  return selectedIndices.value.has(item.globalIndex)
+}
+
+function getStripRangeForEntry(entryIndex: number): { start: number; end: number } | null {
+  let start = -1
+  let end = -1
+  for (let i = 0; i < stripItems.value.length; i++) {
+    if (stripItems.value[i].globalIndex === entryIndex) {
+      if (start === -1) start = i
+      end = i
+    }
+  }
+  return start >= 0 ? { start, end } : null
+}
+
+function onStripItemClick(item: StripCell, e: MouseEvent) {
+  if (item.kind === 'image-variant' && item.image && item.filePath) {
+    selectedIndex.value = item.globalIndex
+    lastAnchorIndex.value = item.globalIndex
+    selectedIndices.value = new Set([item.globalIndex])
+    emit('file-selected', item.image, item.filePath)
+    return
+  }
+  onImageClick(item.globalIndex, e)
+  nextTick(() => ensureIndexVisible(item.globalIndex))
+}
 
 // 计算行高度
 // thumbnail + 24(label区) + 4(border*2) + 8(行间距)
@@ -303,9 +406,25 @@ const rowHeight = computed(() => {
   return currentThumbnailSize.value + 24 + 4 + 8
 })
 
-// Strip 模式下单个缩略图的水平宽度 (thumbnail-size + padding)
-// thumbnail-size(130) + padding*2(8)
-const stripItemWidth = 130 + 12
+// Strip 模式下单个缩略图的水平宽度 (thumbnail-size + padding*2 + border*2)
+const stripItemWidth = STRIP_THUMB_SIZE + 12
+
+// 同步目录统计到状态栏
+watch(
+  [() => folders.value.length, () => images.value.length, () => selectedIndices.value.size],
+  ([folderCount, imageCount, selectedCount]) => {
+    appState.setDirectoryStats({ folderCount, imageCount, selectedCount })
+  },
+  { immediate: true },
+)
+
+// 弹窗开关同步到全局模态计数，防止全局快捷键穿透
+watch(exifDialogVisible, (open, prev) => {
+  if (open !== prev) appState.setModalOpen(open)
+})
+watch(hdrDialogVisible, (open, prev) => {
+  if (open !== prev) appState.setModalOpen(open)
+})
 
 // 加载会话计数器：每次 loadDirectory 自增并生成唯一 session，用于丢弃旧响应/旧事件，
 // 防止快速切换文件夹时旧数据污染。
@@ -456,15 +575,42 @@ function onImageDblClick(index: number) {
 const HDR_CONVERTIBLE_RE = /\.(tif|tiff|bmp)$/i
 
 function onContextMenu(e: MouseEvent) {
-  const menuItems = [
-    { label: '刷新目录', action: loadDirectory },
-    { label: '删除', action: requestDelete },
+  // 右键直接点在未选中的缩略图上时，先选中该图（若点在已有多选范围内则保留多选）
+  const thumbEl = (e.target as HTMLElement | null)?.closest('.image-thumbnail') as HTMLElement | null
+  if (thumbEl?.dataset.index != null) {
+    const idx = Number(thumbEl.dataset.index)
+    if (!Number.isNaN(idx) && !selectedIndices.value.has(idx)) {
+      const entry = entries.value[idx]
+      if (entry?.kind === 'image') {
+        selectedIndex.value = idx
+        lastAnchorIndex.value = idx
+        selectedIndices.value = new Set([idx])
+        emit('image-selected', entry.image)
+      }
+    }
+  }
+
+  const hasSelection = selectedIndices.value.size > 0
+  const menuItems: MenuItemDef[] = [
+    { label: '刷新目录', icon: RefreshCw, action: () => { void loadDirectory() } },
   ]
 
-  if (selectedIndices.value.size > 0) {
-    menuItems.push({ label: '修改EXIF信息', action: openExifDialog })
-    // 0.3.4：选中图像 → 转换为 HDR（TIF / BMP 才真正可转，弹窗里会说明）
-    menuItems.push({ label: '转换为 HDR', action: openHdrDialog })
+  if (hasSelection) {
+    menuItems.push(
+      { label: '修改 EXIF 信息', icon: FileEdit, action: openExifDialog },
+      { label: '转换为 HDR', icon: Sparkles, action: openHdrDialog },
+    )
+  }
+
+  if (hasSelection || appState.state.currentImage) {
+    menuItems.push({
+      label: '删除',
+      icon: Trash2,
+      shortcut: 'Del',
+      danger: true,
+      dividerBefore: true,
+      action: requestDelete,
+    })
   }
 
   showMenu(e, menuItems)
@@ -542,7 +688,10 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
       fields,
     })
     const failed = results.filter(result => !result.success)
-    appState.finishTask(taskId, failed.length)
+    const errorDetails = failed
+      .slice(0, 6)
+      .map(result => `${fileNameOfPath(result.filePath)}: ${result.error ?? '未知错误'}`)
+    appState.finishTask(taskId, failed.length, errorDetails)
 
     // 直接使用后端随结果回传的 exifInfo 更新缓存，省去 N 次串行 read_exif IPC
     for (const result of results) {
@@ -554,18 +703,9 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
         img.exifInfo = result.exifInfo
       }
     }
-
-    if (failed.length > 0) {
-      const detail = failed
-        .slice(0, 5)
-        .map(result => `${fileNameOfPath(result.filePath)}: ${result.error ?? '未知错误'}`)
-        .join('\n')
-      alert(`有 ${failed.length} 个文件保存失败:\n${detail}`)
-    }
   } catch (e) {
     console.error('Failed to write EXIF info:', e)
-    appState.finishTask(taskId, filePaths.length)
-    alert('保存EXIF信息失败: ' + e)
+    appState.finishTask(taskId, filePaths.length, [String(e)])
   }
 }
 
@@ -591,7 +731,7 @@ async function openHdrDialog() {
     console.error('Failed to plan HDR conversion:', e)
     if (token === hdrPlanToken) {
       closeHdrDialog()
-      alert('检查所选照片失败: ' + e)
+      appState.pushNotice('error', '检查所选照片失败', String(e))
     }
   } finally {
     if (token === hdrPlanToken) {
@@ -607,7 +747,7 @@ function closeHdrDialog() {
   hdrPlanLoading.value = false
 }
 
-/// 确认转换：弹窗立即关闭，后台任务通过 task-progress 事件驱动左上角进度浮层。
+/// 确认转换：弹窗立即关闭，后台任务通过 task-progress 事件驱动右下角进度浮层。
 async function handleHdrConfirm() {
   const paths = selectedImages()
     .map(hdrSourcePath)
@@ -631,19 +771,13 @@ async function handleHdrConfirm() {
     }
 
     const failed = results.filter(result => !result.success)
-    appState.finishTask(taskId, failed.length)
-
-    if (failed.length > 0) {
-      const detail = failed
-        .slice(0, 5)
-        .map(result => `${fileNameOfPath(result.inputPath)}: ${result.error ?? '未知错误'}`)
-        .join('\n')
-      alert(`有 ${failed.length} 张图像转换失败:\n${detail}`)
-    }
+    const errorDetails = failed
+      .slice(0, 6)
+      .map(result => `${fileNameOfPath(result.inputPath)}: ${result.error ?? '未知错误'}`)
+    appState.finishTask(taskId, failed.length, errorDetails)
   } catch (e) {
     console.error('Failed to convert to HDR:', e)
-    appState.finishTask(taskId, paths.length)
-    alert('转换为 HDR 失败: ' + e)
+    appState.finishTask(taskId, paths.length, [String(e)])
   }
 }
 
@@ -668,8 +802,10 @@ function applyHdrResults(results: HdrConvertResult[]) {
 
 function navigateImage(direction: number) {
   if (entries.value.length === 0) return
-  // 文件夹恒排在前面，方向键导航要跳过它们
-  let newIndex = selectedIndex.value + direction
+  // 首次按方向键且未选中任何图片时，默认落到第一张照片
+  let newIndex = selectedIndex.value < 0
+    ? (direction > 0 ? 0 : entries.value.length - 1)
+    : selectedIndex.value + direction
   while (
     newIndex >= 0 &&
     newIndex < entries.value.length &&
@@ -680,23 +816,147 @@ function navigateImage(direction: number) {
   if (newIndex < 0 || newIndex >= entries.value.length) return
   const entry = entries.value[newIndex]
   selectedIndex.value = newIndex
-  selectedIndices.value.clear()
-  selectedIndices.value.add(newIndex)
+  lastAnchorIndex.value = newIndex
+  selectedIndices.value = new Set([newIndex])
   if (entry.kind === 'image') emit('image-selected', entry.image)
-  ensureIndexVisible(newIndex)
+  nextTick(() => ensureIndexVisible(newIndex))
 }
 
-// 确保指定索引的缩略图在可视区域内（仅在滚出可视区时做最小滚动）
-function ensureIndexVisible(index: number) {
+function navigateGridVertical(deltaRow: -1 | 1) {
+  if (props.mode !== 'grid' || entries.value.length === 0) return
+  const cols = itemsPerRow.value
+  if (cols <= 0) return
+  if (selectedIndex.value < 0) {
+    navigateImage(1)
+    return
+  }
+  let target = selectedIndex.value + deltaRow * cols
+  if (target < 0 || target >= entries.value.length) return
+  // 如果落到文件夹行，按同方向寻找最近的图片
+  if (entries.value[target].kind !== 'image') {
+    const step = deltaRow > 0 ? 1 : -1
+    while (target >= 0 && target < entries.value.length && entries.value[target].kind !== 'image') {
+      target += step
+    }
+    if (target < 0 || target >= entries.value.length) return
+  }
+  const entry = entries.value[target]
+  if (entry.kind !== 'image') return
+  selectedIndex.value = target
+  lastAnchorIndex.value = target
+  selectedIndices.value = new Set([target])
+  emit('image-selected', entry.image)
+  ensureIndexVisible(target)
+}
+
+function canNavigate(direction: -1 | 1): boolean {
+  if (selectedIndex.value < 0) return false
+  let probe = selectedIndex.value + direction
+  while (probe >= 0 && probe < entries.value.length) {
+    if (entries.value[probe].kind === 'image') return true
+    probe += direction
+  }
+  return false
+}
+
+function openSelectedImage() {
+  if (selectedIndex.value < 0 || selectedIndex.value >= entries.value.length) return
+  const entry = entries.value[selectedIndex.value]
+  if (entry?.kind === 'image') {
+    emit('image-dblclick', entry.image)
+  }
+}
+
+// 大图胶片条副格式缩略图预热：静默预加载当前与前后 ±2 组的多文件 RAW/TIF 缩略图，
+// 避免切到多文件照片展开右侧小图时冷解码等待
+const warmedThumbUrls = new Set<string>()
+let prefetchedThumbImages: HTMLImageElement[] = []
+
+function prewarmAdjacentVariantThumbs() {
+  if (props.mode !== 'strip' || selectedIndex.value < 0) return
+
+  const urlsToWarm: string[] = []
+  const collectVariants = (entryIndex: number) => {
+    const entry = entries.value[entryIndex]
+    if (!entry || entry.kind !== 'image') return
+    const ordered = getOrderedGroupPaths(entry.image)
+    if (ordered.length <= 1) return
+    const rev = thumbRevisions.value[entry.image.baseName] ?? entry.image.modifiedTime
+    for (let k = 1; k < ordered.length; k++) {
+      const url = buildThumbnailUrl(ordered[k], rev)
+      if (url && !warmedThumbUrls.has(url)) {
+        urlsToWarm.push(url)
+      }
+    }
+  }
+
+  // 当前组优先，随后按距离顺序预热前后各 2 组图片
+  collectVariants(selectedIndex.value)
+  for (const dir of [1, -1]) {
+    let found = 0
+    let probe = selectedIndex.value + dir
+    while (probe >= 0 && probe < entries.value.length && found < 2) {
+      if (entries.value[probe].kind === 'image') {
+        collectVariants(probe)
+        found += 1
+      }
+      probe += dir
+    }
+  }
+
+  if (urlsToWarm.length === 0) return
+
+  for (const url of urlsToWarm) {
+    warmedThumbUrls.add(url)
+    const img = new window.Image()
+    img.decoding = 'async'
+    img.src = url
+    prefetchedThumbImages.push(img)
+  }
+  // 限制常驻引用上限，避免大图库长时间浏览累积无用 Image 实例
+  if (prefetchedThumbImages.length > 24) {
+    prefetchedThumbImages = prefetchedThumbImages.slice(-24)
+  }
+}
+
+watch(
+  [() => props.mode, selectedIndex],
+  () => {
+    if (props.mode === 'strip') {
+      prewarmAdjacentVariantThumbs()
+    }
+  },
+  { immediate: true },
+)
+
+watch(() => props.selectedFolder, () => {
+  warmedThumbUrls.clear()
+  prefetchedThumbImages = []
+})
+
+// 确保指定条目索引的缩略图（含胶片条中向右展开的同组全部文件）在可视区域内
+function ensureIndexVisible(index: number, instant = false) {
   if (props.mode === 'strip') {
     const el = stripScrollerRef.value?.$el as HTMLElement | undefined
     if (!el) return
-    const itemLeft = index * stripItemWidth
-    const itemRight = itemLeft + stripItemWidth
+    const range = getStripRangeForEntry(index)
+    const startIdx = range?.start ?? index
+    const endIdx = range?.end ?? index
+    const itemLeft = startIdx * stripItemWidth
+    const itemRight = (endIdx + 1) * stripItemWidth
+    let targetLeft: number | null = null
     if (itemLeft < el.scrollLeft) {
-      el.scrollLeft = itemLeft
+      targetLeft = itemLeft
     } else if (itemRight > el.scrollLeft + el.clientWidth) {
-      el.scrollLeft = itemRight - el.clientWidth
+      targetLeft = Math.max(0, itemRight - el.clientWidth)
+    }
+    if (targetLeft !== null) {
+      const dist = Math.abs(targetLeft - el.scrollLeft)
+      if (instant || dist > el.clientWidth * 1.5) {
+        el.scrollLeft = targetLeft
+      } else {
+        el.scrollTo({ left: targetLeft, behavior: 'smooth' })
+      }
     }
   } else {
     const el = gridScrollerRef.value?.$el as HTMLElement | undefined
@@ -725,7 +985,9 @@ watch(() => props.mode, (newMode) => {
         const rowIndex = Math.floor(selectedIndex.value / itemsPerRow.value)
         gridScrollerRef.value.scrollToItem(rowIndex)
       } else if (newMode === 'strip' && stripScrollerRef.value) {
-        stripScrollerRef.value.scrollToItem(selectedIndex.value)
+        const range = getStripRangeForEntry(selectedIndex.value)
+        stripScrollerRef.value.scrollToItem(range?.start ?? selectedIndex.value)
+        nextTick(() => ensureIndexVisible(selectedIndex.value, true))
       }
     })
   }
@@ -879,9 +1141,14 @@ function onMouseUp(e: MouseEvent) {
   dragRect.value = null
 }
 
-// Ctrl+A / Cmd+A 全选
+// Ctrl+A / Cmd+A 全选（弹窗打开或聚焦输入框时不拦截）
 function onKeyDown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
+  if (appState.hasOpenModal()) return
+  const target = e.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
     // 全选只选图片，文件夹不参与 EXIF / 删除等操作
     const imageIndices = entries.value.flatMap((entry, i) =>
       entry.kind === 'image' ? [i] : [],
@@ -906,6 +1173,10 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  warmedThumbUrls.clear()
+  prefetchedThumbImages = []
+  if (exifDialogVisible.value) appState.setModalOpen(false)
+  if (hdrDialogVisible.value) appState.setModalOpen(false)
   if (resizeObserver) {
     resizeObserver.disconnect()
   }
@@ -914,20 +1185,11 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeyDown)
 })
 
-// 更新当前选中图片的评分
-function updateImageRating(rating: number) {
-  if (selectedIndex.value < 0 || selectedIndex.value >= entries.value.length) return
-
-  const entry = entries.value[selectedIndex.value]
-  if (!entry || entry.kind !== 'image') return
-  const image = entry.image
-
-  const target = imageIndex.get(image.baseName)
-  if (!target) return
+function setImageRatingLocal(image: ImageGroup, rating: number) {
+  const target = imageIndex.get(image.baseName) ?? image
   if (target.exifInfo) {
     target.exifInfo.rating = rating
   } else {
-    // EXIF 尚未加载完成时，创建仅含 rating 的 ExifInfo，避免评分静默丢失
     target.exifInfo = {
       datetime: null,
       gpsLatitude: null,
@@ -946,6 +1208,14 @@ function updateImageRating(rating: number) {
       fileCreatedTime: null,
     }
   }
+}
+
+// 更新当前选中图片的评分（兼容单张调用）
+function updateImageRating(rating: number) {
+  if (selectedIndex.value < 0 || selectedIndex.value >= entries.value.length) return
+  const entry = entries.value[selectedIndex.value]
+  if (!entry || entry.kind !== 'image') return
+  setImageRatingLocal(entry.image, rating)
 }
 
 const JPG_EXT_RE = /\.(jpg|jpeg|png)$/i
@@ -989,22 +1259,40 @@ function removeImages(paths: string[]) {
 
   if (currentRemoved) {
     appState.setCurrentImage(null)
+  } else if (
+    appState.state.currentImage &&
+    appState.state.currentFilePath &&
+    pathSet.has(appState.state.currentFilePath)
+  ) {
+    const remainingPaths = getOrderedGroupPaths(appState.state.currentImage)
+    appState.setCurrentFilePath(remainingPaths[0] ?? null)
   }
 }
 
-/// 获取当前选中的前后相邻图片路径（供 ImageViewer 静默预加载）
-function getAdjacentImagePaths(format: 'jpg' | 'raw'): string[] {
+/// 获取当前组内其余格式文件 + 前后相邻图片的完整 photo:// URL（与 ImageViewer 加载 URL 严格一致，命中浏览器内存缓存）
+function getAdjacentPhotoUrls(activeFilePath: string | null): string[] {
   const idx = selectedIndex.value
   if (idx < 0) return []
   const result: string[] = []
+
+  const cur = entries.value[idx]
+  if (cur?.kind === 'image') {
+    for (const p of getOrderedGroupPaths(cur.image)) {
+      if (p === activeFilePath) continue
+      const url = buildPhotoUrl(p, cur.image.modifiedTime)
+      if (url) result.push(url)
+    }
+  }
+
   for (const step of [1, -1]) {
     let probe = idx + step
     while (probe >= 0 && probe < entries.value.length) {
       const entry = entries.value[probe]
       if (entry.kind === 'image') {
-        const preferred = format === 'jpg' ? entry.image.jpgPath : entry.image.rawPath
-        const p = preferred || entry.image.jpgPath || entry.image.rawPath
-        if (p) result.push(p)
+        const ordered = getOrderedGroupPaths(entry.image)
+        const p = entry.image.jpgPath || ordered[0] || entry.image.rawPath
+        const url = buildPhotoUrl(p, entry.image.modifiedTime)
+        if (url) result.push(url)
         break
       }
       probe += step
@@ -1022,14 +1310,17 @@ function onStripWheel(e: WheelEvent) {
 
 defineExpose({
   navigateImage,
+  navigateGridVertical,
+  canNavigate,
+  openSelectedImage,
   requestDelete,
   selectedIndices,
   selectedImages,
-  getAdjacentImagePaths,
+  getAdjacentPhotoUrls,
   images,
   updateImageRating,
+  setImageRatingLocal,
   removeImages,
-  // 重复打开同一目录时 selectedFolder 不变、watch 不触发，供 App 手动刷新
   reload: loadDirectory,
 })
 </script>
@@ -1042,36 +1333,25 @@ defineExpose({
     @contextmenu.prevent="onContextMenu"
     @mousedown="onMouseDown"
   >
-    <!-- 0.3.3：路径栏已提升到 App.vue 的 TopToolbar，与打开目录 / 排序 / 主题同一行 -->
-    <!-- Strip 模式：向上收起按钮 -->
-    <button
-      v-if="mode === 'strip'"
-      class="collapse-up-btn"
-      title="返回浏览视图"
-      @click="emit('collapse-up')"
-    >
-      <ChevronUp class="h-4 w-4" />
-    </button>
-
     <!-- 空状态：未打开目录 -->
     <div v-if="!selectedFolder" class="browser-empty-state">
       <div class="empty-icon">
-        <FolderOpen class="h-12 w-12 text-muted-foreground/50" />
+        <FolderOpen class="h-12 w-12 opacity-40" aria-hidden="true" />
       </div>
       <p class="empty-title">未打开目录</p>
       <p class="empty-desc">点击左上角的文件夹按钮，选择一个图库文件夹开始浏览</p>
       <button type="button" class="open-folder-btn" @click="emit('open-folder-requested')">
-        <FolderOpen class="h-4 w-4" />
+        <FolderOpen class="h-4 w-4" aria-hidden="true" />
         打开目录
       </button>
     </div>
     <div v-else-if="loading" class="browser-loading">
-      <RefreshCw class="h-8 w-8 animate-spin text-muted-foreground" />
-      <span>加载目录中...</span>
+      <RefreshCw class="h-8 w-8 animate-spin" aria-hidden="true" />
+      <span>加载目录中…</span>
     </div>
     <div v-else-if="entries.length === 0" class="browser-empty-state">
       <div class="empty-icon">
-        <Image class="h-12 w-12 text-muted-foreground/50" />
+        <Image class="h-12 w-12 opacity-40" aria-hidden="true" />
       </div>
       <p class="empty-title">空目录</p>
       <p class="empty-desc">此目录中没有子文件夹或支持的图像文件</p>
@@ -1088,7 +1368,7 @@ defineExpose({
       direction="vertical"
       v-slot="{ item }"
     >
-      <div class="thumbnail-row" :style="rowStyle">
+      <div class="thumbnail-row" :style="rowStyle" role="row">
         <template v-for="cell in item.cells" :key="cell.key">
           <FolderThumbnail
             v-if="cell.kind === 'folder' && cell.folder"
@@ -1104,16 +1384,14 @@ defineExpose({
             :selected="selectedIndices.has(cell.globalIndex)"
             :data-index="cell.globalIndex"
             size="large"
-            :info-active="isInfoActive(cell.image)"
             @click="(e: MouseEvent) => onImageClick(cell.globalIndex, e)"
             @dblclick="() => onImageDblClick(cell.globalIndex)"
-            @info-click="(img: ImageGroup) => emit('info-requested', img)"
           />
         </template>
       </div>
     </RecycleScroller>
 
-    <!-- Strip 模式：横向滚动单行 -->
+    <!-- Strip 模式：横向紧凑胶片条（选中多文件组时原地向右展开同组各文件） -->
     <RecycleScroller
       v-else
       ref="stripScrollerRef"
@@ -1122,7 +1400,7 @@ defineExpose({
       :item-size="stripItemWidth"
       key-field="key"
       direction="horizontal"
-      v-slot="{ item, index }"
+      v-slot="{ item }"
       @wheel.prevent="onStripWheel"
     >
       <FolderThumbnail
@@ -1130,18 +1408,21 @@ defineExpose({
         :folder="item.folder"
         :thumbnail-url="getFolderThumbUrl(item.folder)"
         size="normal"
-        @dblclick="() => onImageDblClick(index)"
+        @dblclick="() => onImageDblClick(item.globalIndex)"
       />
       <ImageThumbnail
         v-else-if="item.image"
         :image="item.image"
-        :thumbnail-url="getImageThumbUrl(item.image)"
-        :selected="selectedIndices.has(index)"
+        :thumbnail-url="getStripThumbUrl(item)"
+        :selected="isStripItemSelected(item)"
+        :data-index="item.globalIndex"
+        :variant-label="item.variantLabel"
+        :variant-title="item.variantTitle"
+        :group-pos="item.groupPos"
+        :stacked-hint="item.stackedHint"
         size="normal"
-        :info-active="isInfoActive(item.image)"
-        @click="(e: MouseEvent) => onImageClick(index, e)"
-        @dblclick="() => onImageDblClick(index)"
-        @info-click="(img: ImageGroup) => emit('info-requested', img)"
+        @click="(e: MouseEvent) => onStripItemClick(item, e)"
+        @dblclick="() => onImageDblClick(item.globalIndex)"
       />
     </RecycleScroller>
 
@@ -1157,12 +1438,6 @@ defineExpose({
       }"
     />
 
-    <!-- EXIF 加载中轻量提示（到齐后会有一次排序重排，此提示让用户有预期） -->
-    <div v-if="appState.state.exifLoading && images.length > 0" class="exif-loading-hint">
-      <RefreshCw class="h-3 w-3 animate-spin" />
-      <span>EXIF 加载中…</span>
-    </div>
-
     <ContextMenu
       :visible="menuState.visible"
       :x="menuState.x"
@@ -1173,6 +1448,7 @@ defineExpose({
     <ExifDialog
       ref="exifDialogRef"
       :visible="exifDialogVisible"
+      :selected-images="selectedImages()"
       @confirm="handleExifConfirm"
       @cancel="closeExifDialog"
     />
@@ -1193,29 +1469,6 @@ defineExpose({
   display: flex;
   flex-direction: column;
   position: relative;
-}
-
-/* 向上收起按钮 */
-.collapse-up-btn {
-  position: absolute;
-  top: 4px;
-  right: 8px;
-  z-index: 10;
-  width: 28px;
-  height: 28px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
-  cursor: pointer;
-  color: var(--foreground);
-  transition: all var(--transition-fast);
-}
-
-.collapse-up-btn:hover {
-  background: var(--accent);
 }
 
 /* 空状态 */
@@ -1297,44 +1550,26 @@ defineExpose({
   width: 100%;
 }
 
-/* Strip 模式：横向滚动 (RecycleScroller horizontal) */
+/* Strip 模式：横向紧凑胶片条 */
 .strip-scroller {
   flex: 1 1 0;
   min-height: 0;
+  background: var(--surface-chrome);
 }
 
 .strip-scroller :deep(.vue-recycle-scroller__item-wrapper) {
   display: flex;
-  align-items: flex-start;
-  padding: var(--spacing-xs);
+  align-items: center;
+  padding: 6px 8px;
 }
 
-/* 拖拽框选框 */
+/* 拖拽选择框 */
 .drag-selection-box {
   position: absolute;
   pointer-events: none;
-  border: 1.5px solid var(--primary);
-  background: oklch(from var(--primary) l c h / 0.12);
-  border-radius: 3px;
+  border: 1.5px solid var(--selection-accent);
+  background: var(--selection-soft);
+  border-radius: 4px;
   z-index: 100;
-}
-
-/* EXIF 加载中轻量角标提示 */
-.exif-loading-hint {
-  position: absolute;
-  bottom: 8px;
-  right: 8px;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  background: oklch(from var(--secondary) l c h / 0.9);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
-  color: var(--muted-foreground);
-  font-size: var(--font-size-xs, 11px);
-  pointer-events: none;
-  user-select: none;
 }
 </style>

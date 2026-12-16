@@ -1,10 +1,6 @@
 <script setup lang="ts">
-import { ref, onBeforeUnmount, watch } from 'vue'
-
-export interface MenuItemDef {
-  label: string
-  action: () => void
-}
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import type { MenuItemDef } from '../../composables/useContextMenu'
 
 const props = defineProps<{
   visible: boolean
@@ -18,6 +14,8 @@ const emit = defineEmits<{
 }>()
 
 const menuRef = ref<HTMLElement | null>(null)
+const focusedIndex = ref(-1)
+const adjustedPosition = ref({ x: props.x, y: props.y })
 
 function onClickOutside(e: MouseEvent) {
   if (menuRef.value && !menuRef.value.contains(e.target as Node)) {
@@ -25,46 +23,79 @@ function onClickOutside(e: MouseEvent) {
   }
 }
 
+function onKeyDown(e: KeyboardEvent) {
+  if (!props.visible) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+    return
+  }
+  if (props.items.length === 0) return
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusedIndex.value = (focusedIndex.value + 1) % props.items.length
+    focusCurrentItem()
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusedIndex.value = (focusedIndex.value - 1 + props.items.length) % props.items.length
+    focusCurrentItem()
+  }
+}
+
+function focusCurrentItem() {
+  const buttons = menuRef.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+  buttons?.[focusedIndex.value]?.focus()
+}
+
 function onItemClick(item: MenuItemDef) {
   item.action()
   emit('close')
 }
 
-// Adjust position to keep menu within viewport
-const adjustedPosition = ref({ x: props.x, y: props.y })
+watch(
+  () => [props.x, props.y, props.visible, props.items.length],
+  () => {
+    if (!props.visible) return
 
-watch(() => [props.x, props.y, props.visible], () => {
-  if (!props.visible) return
+    const menuWidth = 204
+    const menuHeight = Math.min(props.items.length * 34 + 16, 320)
 
-  const menuWidth = 180
-  const menuHeight = Math.min(props.items.length * 36 + 8, 300)
+    let newX = props.x
+    let newY = props.y
 
-  let newX = props.x
-  let newY = props.y
+    if (newX + menuWidth > window.innerWidth) {
+      newX = window.innerWidth - menuWidth - 8
+    }
+    if (newY + menuHeight > window.innerHeight) {
+      newY = window.innerHeight - menuHeight - 8
+    }
 
-  // Keep within viewport horizontally
-  if (newX + menuWidth > window.innerWidth) {
-    newX = window.innerWidth - menuWidth - 8
-  }
+    adjustedPosition.value = { x: Math.max(8, newX), y: Math.max(8, newY) }
+  },
+  { immediate: true },
+)
 
-  // Keep within viewport vertically
-  if (newY + menuHeight > window.innerHeight) {
-    newY = window.innerHeight - menuHeight - 8
-  }
-
-  adjustedPosition.value = { x: Math.max(8, newX), y: Math.max(8, newY) }
-}, { immediate: true })
-
-watch(() => props.visible, (isVisible) => {
-  if (isVisible) {
-    document.addEventListener('mousedown', onClickOutside)
-  } else {
-    document.removeEventListener('mousedown', onClickOutside)
-  }
-})
+watch(
+  () => props.visible,
+  (isVisible) => {
+    if (isVisible) {
+      focusedIndex.value = -1
+      document.addEventListener('mousedown', onClickOutside)
+      window.addEventListener('keydown', onKeyDown, true)
+      nextTick(() => menuRef.value?.focus())
+    } else {
+      document.removeEventListener('mousedown', onClickOutside)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  },
+)
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onClickOutside)
+  window.removeEventListener('keydown', onKeyDown, true)
 })
 </script>
 
@@ -74,17 +105,31 @@ onBeforeUnmount(() => {
       <div
         v-if="visible"
         ref="menuRef"
+        role="menu"
+        tabindex="-1"
         class="context-menu"
         :style="{ left: adjustedPosition.x + 'px', top: adjustedPosition.y + 'px' }"
       >
-        <div
-          v-for="(item, i) in items"
-          :key="i"
-          class="context-menu-item"
-          @click="onItemClick(item)"
-        >
-          {{ item.label }}
-        </div>
+        <template v-for="(item, i) in items" :key="`${item.label}-${i}`">
+          <div v-if="item.dividerBefore && i > 0" class="context-menu-divider" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            class="context-menu-item"
+            :class="item.danger && 'context-menu-item--danger'"
+            @mouseenter="focusedIndex = i"
+            @click="onItemClick(item)"
+          >
+            <component
+              :is="item.icon"
+              v-if="item.icon"
+              class="context-menu-icon"
+              aria-hidden="true"
+            />
+            <span class="context-menu-label">{{ item.label }}</span>
+            <span v-if="item.shortcut" class="context-menu-shortcut">{{ item.shortcut }}</span>
+          </button>
+        </template>
       </div>
     </Transition>
   </Teleport>
@@ -93,44 +138,86 @@ onBeforeUnmount(() => {
 <style scoped>
 .context-menu {
   position: fixed;
-  min-width: 160px;
-  background: var(--popover);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
-  box-shadow: var(--shadow-lg);
+  min-width: 196px;
   padding: var(--spacing-xs);
-  z-index: 9999;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  z-index: var(--z-popover);
+  outline: none;
+}
+
+.context-menu-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
 }
 
 .context-menu-item {
-  padding: var(--spacing-sm) var(--spacing-md);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-  transition: all var(--transition-fast);
-  border-radius: calc(var(--radius) - 4px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--popover-foreground);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
-.context-menu-item:hover {
+.context-menu-item:hover,
+.context-menu-item:focus-visible {
   background: var(--accent);
   color: var(--accent-foreground);
 }
 
-/* Transition animations */
+.context-menu-item--danger {
+  color: var(--destructive);
+}
+
+.context-menu-item--danger:hover,
+.context-menu-item--danger:focus-visible {
+  background: var(--destructive-soft);
+  color: var(--destructive);
+}
+
+.context-menu-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+.context-menu-label {
+  flex: 1;
+}
+
+.context-menu-shortcut {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  opacity: 0.8;
+}
+
+.context-menu-item--danger .context-menu-shortcut {
+  color: inherit;
+  opacity: 0.72;
+}
+
 .menu-enter-active,
 .menu-leave-active {
-  transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: opacity 120ms ease, transform 120ms ease;
 }
 
 .menu-enter-from,
 .menu-leave-to {
   opacity: 0;
-  transform: scale(0.95);
-}
-
-.menu-enter-to,
-.menu-leave-from {
-  opacity: 1;
-  transform: scale(1);
+  transform: scale(0.96);
 }
 </style>

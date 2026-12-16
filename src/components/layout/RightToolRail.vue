@@ -1,0 +1,109 @@
+<script setup lang="ts">
+import type { Component } from 'vue'
+import { Info } from 'lucide-vue-next'
+import type { RightPanelId } from '../../stores/appState'
+
+interface ToolDef {
+  id: RightPanelId
+  label: string
+  shortcut: string
+  icon: Component
+}
+
+defineProps<{
+  activePanel: RightPanelId | null
+}>()
+
+const emit = defineEmits<{
+  toggle: [panel: RightPanelId]
+}>()
+
+/// 右侧功能轨条目列表：当前提供「照片信息」，后续新增「编辑 / 调色」等面板时直接追加即可。
+const tools: ToolDef[] = [
+  { id: 'info', label: '照片信息', shortcut: 'I', icon: Info },
+]
+</script>
+
+<template>
+  <nav class="right-tool-rail" aria-label="右侧工具栏">
+    <div v-for="tool in tools" :key="tool.id" class="rail-slot">
+      <span v-if="activePanel === tool.id" class="rail-indicator" aria-hidden="true" />
+      <button
+        type="button"
+        class="rail-btn"
+        :class="activePanel === tool.id && 'rail-btn--active'"
+        :title="`${tool.label} (${tool.shortcut})`"
+        :aria-label="`${tool.label} (${tool.shortcut})`"
+        :aria-pressed="activePanel === tool.id"
+        @click="emit('toggle', tool.id)"
+      >
+        <component :is="tool.icon" class="h-4 w-4" aria-hidden="true" />
+      </button>
+    </div>
+  </nav>
+</template>
+
+<style scoped>
+.right-tool-rail {
+  flex: 0 0 var(--right-rail-width);
+  width: var(--right-rail-width);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0;
+  gap: 6px;
+  background: var(--surface-chrome);
+  border-left: 1px solid var(--border);
+  user-select: none;
+  z-index: 2;
+}
+
+.rail-slot {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rail-indicator {
+  position: absolute;
+  right: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2.5px;
+  border-radius: 2px 0 0 2px;
+  background: var(--selection-accent);
+}
+
+.rail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.rail-btn:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.rail-btn--active {
+  background: var(--selection-soft);
+  color: var(--selection-accent);
+}
+
+.rail-btn--active:hover {
+  background: var(--selection-soft);
+  color: var(--selection-accent);
+}
+</style>

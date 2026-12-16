@@ -1,44 +1,97 @@
 import { reactive } from 'vue'
 import type { ImageGroup, SortField, SortOrder } from '../types/image'
-import type { TaskKind, TaskProgress } from '../types/task'
+import type { AppNotice, NoticeLevel, TaskKind, TaskProgress } from '../types/task'
 
 interface ConfirmDialogState {
   visible: boolean
   title: string
   message: string
   options: { label: string; value: string }[]
-  onConfirm: (value: string) => void
+  onConfirm: (value: string) => void | Promise<void>
   onCancel?: () => void | Promise<void>
 }
 
 export type ViewMode = 'browse' | 'view'
 
+/// 右侧功能轨对应的面板 ID。当前仅包含「照片信息」，后续可直接扩展 'edit' 等工具面板。
+export type RightPanelId = 'info'
+
+interface DirectoryStats {
+  folderCount: number
+  imageCount: number
+  selectedCount: number
+}
+
 interface AppState {
   rootPath: string | null
   selectedFolder: string | null
   currentImage: ImageGroup | null
-  currentFormat: 'jpg' | 'raw'
+  /// 当前大图模式实际展示的文件路径（支持同组 JPG / PNG / TIF / DNG / RAF / BMP 任意多文件切换）
+  currentFilePath: string | null
   sortField: SortField
   sortOrder: SortOrder
   viewMode: ViewMode
   exifLoading: boolean
-  // 0.3.0：右侧详情页不再常驻，由缩略图 / 大图控件上的 i 按钮按需展开
-  infoPanelVisible: boolean
+  /// 当前展开的右侧面板；null 表示收起
+  activeRightPanel: RightPanelId | null
+  /// 当前活跃模态框计数（用于全局快捷键防穿透）
+  openModalCount: number
+  stats: DirectoryStats
   confirmDialog: ConfirmDialogState
-  // 0.3.4：HDR 转换 / EXIF 写入等后台任务，左上角进度浮层据此渲染
   tasks: TaskProgress[]
+  notices: AppNotice[]
+}
+
+const EXT_PRIORITY: Record<string, number> = {
+  jpg: 0,
+  jpeg: 1,
+  png: 2,
+  tif: 3,
+  tiff: 4,
+  dng: 5,
+  raf: 6,
+  bmp: 7,
+}
+
+/// 按主展示优先级返回图片组内的全部文件路径（JPG/PNG 在前，RAW/TIF/BMP 在后）
+export function getOrderedGroupPaths(image: ImageGroup): string[] {
+  const raw = image.allPaths?.length
+    ? image.allPaths
+    : [image.jpgPath, image.rawPath].filter((p): p is string => !!p)
+  const deduped = Array.from(new Set(raw))
+  return deduped.sort((a, b) => {
+    const extA = a.split('.').pop()?.toLowerCase() ?? ''
+    const extB = b.split('.').pop()?.toLowerCase() ?? ''
+    const pa = EXT_PRIORITY[extA] ?? 99
+    const pb = EXT_PRIORITY[extB] ?? 99
+    if (pa !== pb) return pa - pb
+    return a.localeCompare(b)
+  })
+}
+
+export function formatExtLabel(path: string): string {
+  const ext = path.split('.').pop()?.toUpperCase() ?? ''
+  if (ext === 'JPEG') return 'JPG'
+  if (ext === 'TIFF') return 'TIF'
+  return ext || 'FILE'
 }
 
 const state = reactive<AppState>({
   rootPath: null,
   selectedFolder: null,
   currentImage: null,
-  currentFormat: 'jpg',
+  currentFilePath: null,
   sortField: 'name',
   sortOrder: 'asc',
   viewMode: 'browse',
   exifLoading: false,
-  infoPanelVisible: false,
+  activeRightPanel: null,
+  openModalCount: 0,
+  stats: {
+    folderCount: 0,
+    imageCount: 0,
+    selectedCount: 0,
+  },
   confirmDialog: {
     visible: false,
     title: '',
@@ -48,9 +101,11 @@ const state = reactive<AppState>({
     onCancel: undefined,
   },
   tasks: [],
+  notices: [],
 })
 
 let taskCounter = 0
+let noticeCounter = 0
 
 export function useAppState() {
   function setRootPath(path: string | null) {
@@ -61,15 +116,22 @@ export function useAppState() {
     state.selectedFolder = path
   }
 
-  function setCurrentImage(image: ImageGroup | null) {
+  function setCurrentImage(image: ImageGroup | null, preferredPath?: string | null) {
     state.currentImage = image
-    if (image) {
-      state.currentFormat = image.jpgPath ? 'jpg' : 'raw'
+    if (!image) {
+      state.currentFilePath = null
+      return
+    }
+    const ordered = getOrderedGroupPaths(image)
+    if (preferredPath && ordered.includes(preferredPath)) {
+      state.currentFilePath = preferredPath
+    } else {
+      state.currentFilePath = image.jpgPath || ordered[0] || image.rawPath || null
     }
   }
 
-  function setCurrentFormat(format: 'jpg' | 'raw') {
-    state.currentFormat = format
+  function setCurrentFilePath(path: string | null) {
+    state.currentFilePath = path
   }
 
   function setSortField(field: SortField) {
@@ -88,19 +150,31 @@ export function useAppState() {
     state.exifLoading = loading
   }
 
-  function setInfoPanelVisible(visible: boolean) {
-    state.infoPanelVisible = visible
+  function setActiveRightPanel(panel: RightPanelId | null) {
+    state.activeRightPanel = panel
   }
 
-  function toggleInfoPanel() {
-    state.infoPanelVisible = !state.infoPanelVisible
+  function toggleRightPanel(panel: RightPanelId) {
+    state.activeRightPanel = state.activeRightPanel === panel ? null : panel
+  }
+
+  function setDirectoryStats(patch: Partial<DirectoryStats>) {
+    Object.assign(state.stats, patch)
+  }
+
+  function setModalOpen(isOpen: boolean) {
+    state.openModalCount = Math.max(0, state.openModalCount + (isOpen ? 1 : -1))
+  }
+
+  function hasOpenModal(): boolean {
+    return state.confirmDialog.visible || state.openModalCount > 0
   }
 
   function showConfirmDialog(
     title: string,
     message: string,
     options: { label: string; value: string }[],
-    onConfirm: (value: string) => void,
+    onConfirm: (value: string) => void | Promise<void>,
     onCancel?: () => void | Promise<void>,
   ) {
     state.confirmDialog = { visible: true, title, message, options, onConfirm, onCancel }
@@ -110,7 +184,7 @@ export function useAppState() {
     state.confirmDialog.visible = false
   }
 
-  // ── 后台任务进度（0.3.4）─────────────────────────────────────────────────
+  // ── 后台任务进度 ───────────────────────────────────────────────────────────
 
   function startTask(kind: TaskKind, title: string, total: number): string {
     const id = `${kind}-${Date.now()}-${++taskCounter}`
@@ -122,6 +196,7 @@ export function useAppState() {
       total: Math.max(total, 0),
       current: null,
       failed: 0,
+      errorDetails: undefined,
       done: false,
     })
     return id
@@ -137,10 +212,11 @@ export function useAppState() {
     if (task.processed > task.total) task.processed = task.total
   }
 
-  function finishTask(id: string, failed?: number) {
+  function finishTask(id: string, failed?: number, errorDetails?: string[]) {
     const task = state.tasks.find(item => item.id === id)
     if (!task) return
     if (typeof failed === 'number') task.failed = failed
+    if (errorDetails && errorDetails.length > 0) task.errorDetails = errorDetails
     task.processed = task.total
     task.current = null
     task.done = true
@@ -150,24 +226,41 @@ export function useAppState() {
     state.tasks = state.tasks.filter(item => item.id !== id)
   }
 
+  // ── 通知（替代原生 alert）─────────────────────────────────────────────────
+
+  function pushNotice(level: NoticeLevel, title: string, detail?: string): string {
+    const id = `notice-${Date.now()}-${++noticeCounter}`
+    state.notices.push({ id, level, title, detail })
+    return id
+  }
+
+  function removeNotice(id: string) {
+    state.notices = state.notices.filter(item => item.id !== id)
+  }
+
   return {
     state,
     setRootPath,
     setSelectedFolder,
     setCurrentImage,
-    setCurrentFormat,
+    setCurrentFilePath,
     setSortField,
     setSortOrder,
     setViewMode,
     setExifLoading,
-    setInfoPanelVisible,
-    toggleInfoPanel,
+    setActiveRightPanel,
+    toggleRightPanel,
+    setDirectoryStats,
+    setModalOpen,
+    hasOpenModal,
     showConfirmDialog,
     hideConfirmDialog,
     startTask,
     updateTask,
     finishTask,
     removeTask,
+    pushNotice,
+    removeNotice,
   }
 }
 

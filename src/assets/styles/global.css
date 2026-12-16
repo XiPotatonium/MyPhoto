@@ -4,9 +4,17 @@
 @custom-variant dark (&:is(.dark *));
 
 /* ============================================
-   SHADCN-VUE V4 + TAILWIND V4 THEME
-   Based on: https://github.com/unovue/shadcn-vue
+   MYPHOTO NEUTRAL STUDIO THEME (Tailwind v4)
+   Zero-chroma neutral grays for accurate photo review
    ============================================ */
+
+@font-face {
+  font-family: 'Geist';
+  src: url('../fonts/Geist-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
 
 /* --------------------------------------------
    Base Reset & Global Styles
@@ -44,19 +52,22 @@ body {
 }
 
 /* --------------------------------------------
-   Typography - Geist Font
-   To use local Geist font files, place .woff2 files in src/assets/fonts/
-   and add @font-face declarations here. Currently using system font stack.
-   -------------------------------------------- */
-
-/* --------------------------------------------
-   Form Elements
+   Form Elements & Focus Accessibility
    -------------------------------------------- */
 button:not([data-slot="button"]) {
   font-family: inherit;
   font-size: inherit;
   cursor: pointer;
   color: inherit;
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="gridcell"]:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
 }
 
 input, select, textarea {
@@ -78,7 +89,7 @@ input, select, textarea {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
+  background: var(--border-strong);
   border-radius: 4px;
 }
 
@@ -86,21 +97,18 @@ input, select, textarea {
   background: var(--muted-foreground);
 }
 
-/* Firefox scrollbar */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  scrollbar-color: var(--border-strong) transparent;
 }
 
 /* --------------------------------------------
    @theme inline - Tailwind v4 Theme Configuration
    -------------------------------------------- */
 @theme inline {
-  /* Font Family */
-  --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji';
+  --font-sans: 'Geist', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
 
-  /* Breakpoints */
   --breakpoint-xs: 480px;
   --breakpoint-sm: 640px;
   --breakpoint-md: 768px;
@@ -108,166 +116,114 @@ input, select, textarea {
   --breakpoint-xl: 1280px;
   --breakpoint-2xl: 1536px;
 
-  /* Border Radius */
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
   --radius-2xl: calc(var(--radius) + 8px);
-  --radius-3xl: calc(var(--radius) + 12px);
-  --radius-4xl: calc(var(--radius) + 16px);
 
-  /* Animations */
-  --animate-in: fade-in 0.2s ease-out;
-  --animate-out: fade-out 0.2s ease-out;
-  --animate-slide-in: slide-in 0.2s ease-out;
-  --animate-slide-out: slide-out 0.2s ease-out;
+  --animate-in: fade-in 0.18s ease-out;
+  --animate-out: fade-out 0.14s ease-out;
 
-  /* Core Colors */
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-
-  /* Component Colors */
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
-
-  /* Brand Colors */
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
-
-  /* State Colors */
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
-
-  /* UI Colors */
+  --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-
-  /* Chart Colors */
-  --color-chart-1: var(--chart-1);
-  --color-chart-2: var(--chart-2);
-  --color-chart-3: var(--chart-3);
-  --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-
-  /* Sidebar Colors */
-  --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-ring: var(--sidebar-ring);
-
-  /* Extended Colors */
-  --color-surface: var(--surface);
-  --color-surface-foreground: var(--surface-foreground);
-  --color-code: var(--code);
-  --color-code-foreground: var(--code-foreground);
-  --color-code-highlight: var(--code-highlight);
-  --color-code-number: var(--code-number);
-  --color-selection: var(--selection);
-  --color-selection-foreground: var(--selection-foreground);
-
-  /* Neutral Scale */
-  --color-neutral-50: var(--neutral-50);
-  --color-neutral-100: var(--neutral-100);
-  --color-neutral-200: var(--neutral-200);
-  --color-neutral-300: var(--neutral-300);
-  --color-neutral-400: var(--neutral-400);
-  --color-neutral-500: var(--neutral-500);
-  --color-neutral-600: var(--neutral-600);
-  --color-neutral-700: var(--neutral-700);
-  --color-neutral-800: var(--neutral-800);
-  --color-neutral-900: var(--neutral-900);
-  --color-neutral-950: var(--neutral-950);
 }
 
 /* --------------------------------------------
-   Light Theme Variables
+   Light Theme — Neutral Studio (chroma = 0)
    -------------------------------------------- */
 :root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.13 0.028 261.692);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.13 0.028 261.692);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.13 0.028 261.692);
-  --primary: oklch(0.21 0.034 264.665);
-  --primary-foreground: oklch(0.985 0.002 247.839);
-  --secondary: oklch(0.967 0.003 264.542);
-  --secondary-foreground: oklch(0.21 0.034 264.665);
-  --muted: oklch(0.967 0.003 264.542);
-  --muted-foreground: oklch(0.551 0.027 264.364);
-  --accent: oklch(0.967 0.003 264.542);
-  --accent-foreground: oklch(0.21 0.034 264.665);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.928 0.006 264.531);
-  --input: oklch(0.928 0.006 264.531);
-  --ring: oklch(0.707 0.022 261.325);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0.002 247.839);
-  --sidebar-foreground: oklch(0.13 0.028 261.692);
-  --sidebar-primary: oklch(0.21 0.034 264.665);
-  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-accent: oklch(0.967 0.003 264.542);
-  --sidebar-accent-foreground: oklch(0.21 0.034 264.665);
-  --sidebar-border: oklch(0.928 0.006 264.531);
-  --sidebar-ring: oklch(0.707 0.022 261.325);
+  --radius: 0.5rem;
+  --background: #f3f3f3;
+  --foreground: #141414;
+  --surface-chrome: #fafafa;
+  --surface-panel: #ffffff;
+  --surface-tile: #e9e9e9;
+  --surface-elevated: #ebebeb;
+
+  --card: #ffffff;
+  --card-foreground: #141414;
+  --popover: #ffffff;
+  --popover-foreground: #141414;
+
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #ebebeb;
+  --secondary-foreground: #141414;
+  --muted: #ebebeb;
+  --muted-foreground: #595959;
+  --accent: #e5e5e5;
+  --accent-foreground: #141414;
+
+  --selection-accent: #2563eb;
+  --selection-soft: rgb(37 99 235 / 0.11);
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --destructive-soft: rgb(220 38 38 / 0.09);
+
+  --border: rgb(0 0 0 / 0.08);
+  --border-strong: rgb(0 0 0 / 0.15);
+  --input: rgb(0 0 0 / 0.15);
+  --ring: #2563eb;
 }
-
-.dark {
-  --background: oklch(0.21 0.03 265);
-  --foreground: oklch(0.985 0.002 247.839);
-  --card: oklch(0.21 0.034 264.665);
-  --card-foreground: oklch(0.985 0.002 247.839);
-  --popover: oklch(0.21 0.034 264.665);
-  --popover-foreground: oklch(0.985 0.002 247.839);
-  --primary: oklch(0.928 0.006 264.531);
-  --primary-foreground: oklch(0.21 0.034 264.665);
-  --secondary: oklch(0.278 0.033 256.848);
-  --secondary-foreground: oklch(0.985 0.002 247.839);
-  --muted: oklch(0.278 0.033 256.848);
-  --muted-foreground: oklch(0.707 0.022 261.325);
-  --accent: oklch(0.278 0.033 256.848);
-  --accent-foreground: oklch(0.985 0.002 247.839);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.551 0.027 264.364);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.21 0.034 264.665);
-  --sidebar-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-accent: oklch(0.278 0.033 256.848);
-  --sidebar-accent-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.551 0.027 264.364);
-}
-
-
 
 /* --------------------------------------------
-   Base Layer Styles
+   Dark Theme — Neutral Studio (chroma = 0)
+   Eliminates cool slate cast for true color grading
+   -------------------------------------------- */
+.dark {
+  --background: #0b0b0b;
+  --foreground: #f4f4f5;
+  --surface-chrome: #131313;
+  --surface-panel: #171717;
+  --surface-tile: #141414;
+  --surface-elevated: #202020;
+
+  --card: #171717;
+  --card-foreground: #f4f4f5;
+  --popover: #1c1c1e;
+  --popover-foreground: #f4f4f5;
+
+  --primary: #f4f4f5;
+  --primary-foreground: #111111;
+  --secondary: #202020;
+  --secondary-foreground: #f4f4f5;
+  --muted: #202020;
+  --muted-foreground: #9a9aa0;
+  --accent: #262626;
+  --accent-foreground: #f4f4f5;
+
+  --selection-accent: #3b82f6;
+  --selection-soft: rgb(59 130 246 / 0.16);
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --destructive-soft: rgb(239 68 68 / 0.12);
+
+  --border: rgb(255 255 255 / 0.08);
+  --border-strong: rgb(255 255 255 / 0.15);
+  --input: rgb(255 255 255 / 0.14);
+  --ring: #3b82f6;
+}
+
+/* --------------------------------------------
+   Base Layer & Utilities
    -------------------------------------------- */
 @layer base {
   * {
@@ -279,85 +235,47 @@ input, select, textarea {
   }
 }
 
-/* --------------------------------------------
-   Utility Classes
-   -------------------------------------------- */
 @layer utilities {
-  /* Focus Ring */
   .focus-ring {
     @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
   }
 
-  /* Text Balance */
-  .text-balance {
-    text-wrap: balance;
-  }
-
-  /* Step Animation */
-  .step {
-    counter-increment: step;
-  }
-
-  .step::before {
-    @apply absolute inline-flex h-9 w-9 items-center justify-center rounded-full border-4 border-background bg-muted text-center -indent-px font-mono text-base font-medium;
-    @apply ml-[-50px] mt-[-4px];
-    content: counter(step);
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }
 
-/* --------------------------------------------
-   Animation Keyframes
-   -------------------------------------------- */
 @keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @keyframes fade-out {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
-@keyframes slide-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes slide-out {
-  from {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  to {
-    opacity: 0;
-    transform: translateY(10px);
+/* Respect OS reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
 /* --------------------------------------------
-   User Select: disable in interactive areas,
-   allow in info panels and dialogs
+   User Select Policy
    -------------------------------------------- */
 .image-browser,
 .image-viewer {
   user-select: none;
 }
 
-.exif-display,
+.inspector-panel,
 .exif-dialog,
 .confirm-dialog {
   user-select: text;

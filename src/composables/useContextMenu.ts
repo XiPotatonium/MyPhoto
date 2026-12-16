@@ -1,8 +1,12 @@
-import { reactive } from 'vue'
+import { reactive, type Component } from 'vue'
 
 export interface MenuItemDef {
   label: string
   action: () => void
+  icon?: Component
+  shortcut?: string
+  danger?: boolean
+  dividerBefore?: boolean
 }
 
 interface MenuState {

@@ -34,10 +34,10 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
     @dblclick.stop="(e) => emit('dblclick', e)"
   >
     <div class="folder-card">
-      <!-- 封面完整铺满圆角卡片；文件夹身份交给左上角徽标，不再用色块伪造 tab -->
       <img
         v-if="thumbnailUrl && !imgError"
         :src="thumbnailUrl"
+        :alt="folder.name"
         class="folder-photo"
         loading="lazy"
         decoding="async"
@@ -47,12 +47,11 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
       <div v-else class="folder-empty">
         <FolderClosed class="folder-empty-icon" aria-hidden="true" />
       </div>
-      <div class="folder-badge">
+      <div class="folder-badge tabular-nums">
         <FolderClosed class="folder-badge-icon" aria-hidden="true" />
         <span>{{ folder.photoCount }}</span>
       </div>
     </div>
-    <!-- 与 ImageThumbnail 的 .thumb-label 完全对齐，无需占位空 div -->
     <div class="folder-label" :title="folder.name">{{ folder.name }}</div>
   </div>
 </template>
@@ -64,7 +63,7 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
   align-items: center;
   padding: var(--spacing-xs);
   border: 2px solid transparent;
-  border-radius: calc(var(--radius) - 2px);
+  border-radius: var(--radius-md);
   cursor: pointer;
   transition: background var(--transition-fast);
 }
@@ -77,16 +76,15 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
   filter: brightness(1.06);
 }
 
-/* 沿用 Card.vue 的 rounded + border + shadow-sm 语言，与照片卡片同一套圆角 */
 .folder-card {
   position: relative;
   width: var(--thumbnail-size);
   height: var(--thumbnail-size);
-  border-radius: calc(var(--radius) - 4px);
+  border-radius: var(--radius-sm);
   overflow: hidden;
-  background: var(--muted);
+  background: var(--surface-tile);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-xs);
 }
 
 .folder-photo {
@@ -105,68 +103,64 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--muted);
+  background: var(--surface-tile);
   color: var(--muted-foreground);
 }
 
 .folder-empty-icon {
-  width: 42%;
-  height: 42%;
-  max-width: 72px;
-  max-height: 72px;
+  width: 40%;
+  height: 40%;
+  max-width: 64px;
+  max-height: 64px;
   stroke-width: 1.25;
-  opacity: 0.4;
+  opacity: 0.38;
 }
 
-/* 左上角胶囊徽标：FolderClosed 图标 + 直属照片数，是文件夹与照片的唯一区分点 */
 .folder-badge {
   position: absolute;
-  top: 6px;
-  left: 6px;
+  top: 4px;
+  left: 4px;
   z-index: 1;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid rgb(255 255 255 / 0.22);
-  border-radius: 11px;
-  background: rgb(0 0 0 / 0.55);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 600;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--color-pill-dark-border);
+  border-radius: 999px;
+  background: var(--color-pill-dark);
+  color: #f4f4f5;
+  font-size: 10.5px;
+  font-weight: var(--font-weight-semibold);
   line-height: 1;
   pointer-events: none;
-  transition: background var(--transition-fast),
-              border-color var(--transition-fast),
-              color var(--transition-fast);
+  transition: background var(--transition-fast), border-color var(--transition-fast);
 }
 
 .folder-badge-icon {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
 }
 
 .folder-thumbnail:hover .folder-badge {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--selection-accent);
+  border-color: var(--selection-accent);
+  color: #ffffff;
 }
 
 .folder-label {
   margin-top: var(--spacing-xs);
-  font-size: var(--font-size-xs);
+  font-size: 11px;
   color: var(--muted-foreground);
   text-align: center;
   width: var(--thumbnail-size);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
 }
 
-/* Large size variant（0.3.2 弹性网格）：与 ImageThumbnail 同一套规则 */
 .folder-thumbnail--large .folder-card {
   width: min(100%, var(--thumbnail-size-large));
   height: auto;
@@ -174,20 +168,20 @@ const title = computed(() => `${props.folder.name} · ${props.folder.photoCount}
 }
 
 .folder-thumbnail--large .folder-label {
+  font-size: var(--font-size-xs);
   width: min(100%, var(--thumbnail-size-large));
 }
 
 .folder-thumbnail--large .folder-badge {
-  top: 8px;
-  left: 8px;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 13px;
-  font-size: 12px;
+  top: 7px;
+  left: 7px;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .folder-thumbnail--large .folder-badge-icon {
-  width: 15px;
-  height: 15px;
+  width: 13px;
+  height: 13px;
 }
 </style>

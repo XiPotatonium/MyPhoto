@@ -121,9 +121,10 @@ function handleOpenChange(open: boolean) {
   width: 40px;
   height: 40px;
   flex-shrink: 0;
-  border-radius: calc(var(--radius) - 2px);
-  background: var(--primary);
-  color: var(--primary-foreground);
+  border-radius: var(--radius-md);
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  color: var(--foreground);
 }
 
 .hdr-dialog-body {
@@ -203,8 +204,8 @@ function handleOpenChange(open: boolean) {
   gap: 10px;
   padding: 10px 12px;
   border: 1px solid var(--destructive);
-  border-radius: calc(var(--radius) - 2px);
-  background: oklch(from var(--destructive) l c h / 0.08);
+  border-radius: var(--radius-md);
+  background: var(--destructive-soft);
 }
 
 .hdr-warning-icon {
