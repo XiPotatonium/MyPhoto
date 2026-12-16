@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
+import { ref, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { ChevronLeft, ChevronRight, ImageOff, Loader2, Maximize2, ZoomIn, ZoomOut } from 'lucide-vue-next'
 import type { ImageGroup } from '../../types/image'
 import { buildPhotoUrl } from '../../utils/mediaUrl'
@@ -28,32 +28,44 @@ const emit = defineEmits<{
 
 const viewportRef = ref<HTMLDivElement>()
 const imgRef = ref<HTMLImageElement>()
+const scaleReadoutRef = ref<HTMLSpanElement>()
 
 const imageUrl = ref<string | null>(null)
 const loading = ref(false)
-const isSwapping = ref(false)
+const loadFailed = ref(false)
 let loadingTimer: number | null = null
-let swapRaf: number | null = null
+let clearInactiveTimer: number | null = null
+let lastLoadedBaseName: string | null = null
+let wasActive = false
 
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
 const viewportWidth = ref(0)
 const viewportHeight = ref(0)
 
-// 相对于原始像素的缩放比例（1.0 = 1:1 原始像素）
-const pixelScale = ref(1)
+// UI 按钮状态用的响应式缩放快照（仅在手势开始/结束或落位时同步，避免 rAF 每帧触发整组件重渲染）
+const uiScale = ref(1)
 const MAX_PIXEL_SCALE = 4
 const ZOOM_STEP = 0.18
 
-const translateX = ref(0)
-const translateY = ref(0)
+// 纯 DOM 合成层实时变换状态（零 Vue 响应式开销）
+let liveScale = 1
+let liveTx = 0
+let liveTy = 0
+let targetScale = 1
+let targetTx = 0
+let targetTy = 0
+let zoomRafId: number | null = null
+
 const isDragging = ref(false)
-const isWheelZooming = ref(false)
-let wheelZoomTimer: number | null = null
-const dragStartX = ref(0)
-const dragStartY = ref(0)
-const dragStartTranslateX = ref(0)
-const dragStartTranslateY = ref(0)
+let dragStartX = 0
+let dragStartY = 0
+let dragStartTx = 0
+let dragStartTy = 0
+
+function prefersReducedMotion(): boolean {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+}
 
 const fitScale = computed(() => {
   if (
@@ -66,19 +78,28 @@ const fitScale = computed(() => {
 })
 
 const minPixelScale = computed(() => fitScale.value)
-const scalePercent = computed(() => Math.round(pixelScale.value * 100) + '%')
-const canZoomIn = computed(() => pixelScale.value < MAX_PIXEL_SCALE - 0.001)
-const canZoomOut = computed(() => pixelScale.value > minPixelScale.value + 0.001)
-const isAtOneToOne = computed(() => Math.abs(pixelScale.value - 1) < 0.01)
+const scalePercent = computed(() => Math.round(uiScale.value * 100) + '%')
+const canZoomIn = computed(() => uiScale.value < MAX_PIXEL_SCALE - 0.001)
+const canZoomOut = computed(() => uiScale.value > minPixelScale.value + 0.001)
+const isAtOneToOne = computed(() => Math.abs(uiScale.value - 1) < 0.01)
 
 const isPanEnabled = computed(() => {
   if (naturalWidth.value === 0 || viewportWidth.value === 0) return false
-  const imgW = naturalWidth.value * pixelScale.value
-  const imgH = naturalHeight.value * pixelScale.value
+  const imgW = naturalWidth.value * uiScale.value
+  const imgH = naturalHeight.value * uiScale.value
   return imgW > viewportWidth.value + 1 || imgH > viewportHeight.value + 1
 })
 
-const isZoomed = computed(() => Math.abs(pixelScale.value - fitScale.value) > 0.001)
+const isZoomed = computed(() => Math.abs(uiScale.value - fitScale.value) > 0.001)
+
+function applyDomTransform() {
+  if (imgRef.value) {
+    imgRef.value.style.transform = `translate3d(${liveTx}px, ${liveTy}px, 0) scale(${liveScale})`
+  }
+  if (scaleReadoutRef.value) {
+    scaleReadoutRef.value.textContent = `${Math.round(liveScale * 100)}%`
+  }
+}
 
 function updateViewportSize() {
   if (viewportRef.value) {
@@ -87,55 +108,125 @@ function updateViewportSize() {
   }
 }
 
+function stopZoomAnimation() {
+  if (zoomRafId !== null) {
+    window.cancelAnimationFrame(zoomRafId)
+    zoomRafId = null
+  }
+  targetScale = liveScale
+  targetTx = liveTx
+  targetTy = liveTy
+  uiScale.value = liveScale
+}
+
+function snapTransform(scale: number, tx: number, ty: number) {
+  if (zoomRafId !== null) {
+    window.cancelAnimationFrame(zoomRafId)
+    zoomRafId = null
+  }
+  liveScale = scale
+  liveTx = tx
+  liveTy = ty
+  targetScale = scale
+  targetTx = tx
+  targetTy = ty
+  uiScale.value = scale
+  applyDomTransform()
+}
+
+function stepZoomAnimation() {
+  const ds = targetScale - liveScale
+  const dx = targetTx - liveTx
+  const dy = targetTy - liveTy
+
+  if (Math.abs(ds) < 0.0005 && Math.abs(dx) < 0.25 && Math.abs(dy) < 0.25) {
+    liveScale = targetScale
+    liveTx = targetTx
+    liveTy = targetTy
+    zoomRafId = null
+    applyDomTransform()
+    uiScale.value = liveScale
+    return
+  }
+
+  const k = 0.28
+  liveScale += ds * k
+  liveTx += dx * k
+  liveTy += dy * k
+  applyDomTransform()
+  zoomRafId = window.requestAnimationFrame(stepZoomAnimation)
+}
+
+function animateTransformTo(nextScale: number, nextTx: number, nextTy: number) {
+  if (prefersReducedMotion()) {
+    snapTransform(nextScale, nextTx, nextTy)
+    return
+  }
+  targetScale = nextScale
+  targetTx = nextTx
+  targetTy = nextTy
+  // 立即同步一次目标缩放状态给按钮禁用/1:1高亮/抓手光标，后续 rAF 全程零 Vue 重渲染
+  uiScale.value = nextScale
+  if (zoomRafId === null) {
+    zoomRafId = window.requestAnimationFrame(stepZoomAnimation)
+  }
+}
+
 function onImageLoad() {
   if (imgRef.value && naturalWidth.value === 0) {
     naturalWidth.value = imgRef.value.naturalWidth
     naturalHeight.value = imgRef.value.naturalHeight
     updateViewportSize()
-    pixelScale.value = fitScale.value
-    translateX.value = 0
-    translateY.value = 0
+    snapTransform(fitScale.value, 0, 0)
+  } else {
+    applyDomTransform()
   }
 }
 
-function resetTransform() {
-  pixelScale.value = fitScale.value
-  translateX.value = 0
-  translateY.value = 0
+function resetTransform(immediate = false) {
+  if (immediate) {
+    snapTransform(fitScale.value, 0, 0)
+  } else {
+    animateTransformTo(fitScale.value, 0, 0)
+  }
 }
 
 function applyZoom(newScale: number, anchorX = 0, anchorY = 0) {
   const clamped = Math.min(Math.max(newScale, minPixelScale.value), MAX_PIXEL_SCALE)
-  const oldScale = pixelScale.value
-  if (Math.abs(clamped - oldScale) < 1e-5) return
+  const baseScale = zoomRafId !== null ? targetScale : liveScale
+  const baseTx = zoomRafId !== null ? targetTx : liveTx
+  const baseTy = zoomRafId !== null ? targetTy : liveTy
+
+  if (Math.abs(clamped - baseScale) < 1e-5) return
 
   if (clamped <= minPixelScale.value + 0.001) {
-    pixelScale.value = minPixelScale.value
-    translateX.value = 0
-    translateY.value = 0
+    animateTransformTo(minPixelScale.value, 0, 0)
     return
   }
 
-  const ratio = clamped / oldScale
-  translateX.value = anchorX - (anchorX - translateX.value) * ratio
-  translateY.value = anchorY - (anchorY - translateY.value) * ratio
-  pixelScale.value = clamped
+  const ratio = clamped / baseScale
+  const nextTx = anchorX - (anchorX - baseTx) * ratio
+  const nextTy = anchorY - (anchorY - baseTy) * ratio
+  animateTransformTo(clamped, nextTx, nextTy)
 }
 
 function zoomIn() {
-  if (!canZoomIn.value) return
-  applyZoom(pixelScale.value * (1 + ZOOM_STEP))
+  const baseScale = zoomRafId !== null ? targetScale : liveScale
+  if (baseScale >= MAX_PIXEL_SCALE - 0.001) return
+  applyZoom(baseScale * (1 + ZOOM_STEP))
 }
 
 function zoomOut() {
-  if (!canZoomOut.value) return
-  applyZoom(pixelScale.value / (1 + ZOOM_STEP))
+  const baseScale = zoomRafId !== null ? targetScale : liveScale
+  if (baseScale <= minPixelScale.value + 0.001) return
+  applyZoom(baseScale / (1 + ZOOM_STEP))
 }
 
 function toggleOneToOne(anchorX = 0, anchorY = 0) {
   if (naturalWidth.value === 0) return
-  if (isZoomed.value) {
-    resetTransform()
+  const baseScale = zoomRafId !== null ? targetScale : liveScale
+  if (Math.abs(baseScale - fitScale.value) > 0.001) {
+    resetTransform(false)
   } else {
     const target = fitScale.value < 0.99 ? 1 : 2
     applyZoom(target, anchorX, anchorY)
@@ -158,30 +249,28 @@ function onWheel(e: WheelEvent) {
   const anchorX = e.clientX - rect.left - rect.width / 2
   const anchorY = e.clientY - rect.top - rect.height / 2
 
-  isWheelZooming.value = true
-  if (wheelZoomTimer !== null) window.clearTimeout(wheelZoomTimer)
-  wheelZoomTimer = window.setTimeout(() => {
-    isWheelZooming.value = false
-    wheelZoomTimer = null
-  }, 120)
-
+  const baseScale = zoomRafId !== null ? targetScale : liveScale
   const factor = e.deltaY > 0 ? 1 / (1 + ZOOM_STEP) : 1 + ZOOM_STEP
-  applyZoom(pixelScale.value * factor, anchorX, anchorY)
+  applyZoom(baseScale * factor, anchorX, anchorY)
 }
 
 function onMouseDown(e: MouseEvent) {
   if (e.button !== 0 || !isPanEnabled.value) return
+  stopZoomAnimation()
   isDragging.value = true
-  dragStartX.value = e.clientX
-  dragStartY.value = e.clientY
-  dragStartTranslateX.value = translateX.value
-  dragStartTranslateY.value = translateY.value
+  dragStartX = e.clientX
+  dragStartY = e.clientY
+  dragStartTx = liveTx
+  dragStartTy = liveTy
 }
 
 function onMouseMove(e: MouseEvent) {
   if (!isDragging.value) return
-  translateX.value = dragStartTranslateX.value + (e.clientX - dragStartX.value)
-  translateY.value = dragStartTranslateY.value + (e.clientY - dragStartY.value)
+  liveTx = dragStartTx + (e.clientX - dragStartX)
+  liveTy = dragStartTy + (e.clientY - dragStartY)
+  targetTx = liveTx
+  targetTy = liveTy
+  applyDomTransform()
 }
 
 function onMouseUp() {
@@ -198,9 +287,9 @@ onMounted(() => {
   if (viewportRef.value) {
     updateViewportSize()
     resizeObserver = new ResizeObserver(() => {
-      const wasFitted = !isZoomed.value
+      const wasFitted = Math.abs(liveScale - fitScale.value) <= 0.002 && zoomRafId === null
       updateViewportSize()
-      if (wasFitted) resetTransform()
+      if (wasFitted) resetTransform(true)
     })
     resizeObserver.observe(viewportRef.value)
   }
@@ -208,9 +297,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   resizeObserver?.disconnect()
-  if (wheelZoomTimer !== null) window.clearTimeout(wheelZoomTimer)
-  if (loadingTimer !== null) window.clearTimeout(loadingTimer)
-  if (swapRaf !== null) window.cancelAnimationFrame(swapRaf)
+  stopZoomAnimation()
+  clearLoadingTimer()
+  clearInactivePurgeTimer()
   imageUrl.value = null
 })
 
@@ -236,9 +325,8 @@ function triggerPrefetch() {
 function resetImageState() {
   naturalWidth.value = 0
   naturalHeight.value = 0
-  pixelScale.value = 1
-  translateX.value = 0
-  translateY.value = 0
+  snapTransform(1, 0, 0)
+  lastLoadedBaseName = null
 }
 
 function clearLoadingTimer() {
@@ -248,18 +336,47 @@ function clearLoadingTimer() {
   }
 }
 
+function clearInactivePurgeTimer() {
+  if (clearInactiveTimer !== null) {
+    window.clearTimeout(clearInactiveTimer)
+    clearInactiveTimer = null
+  }
+}
+
 async function loadImage() {
   const seq = ++loadSeq
+  const enteringViewer = props.active && !wasActive
+  wasActive = props.active
   clearLoadingTimer()
+  clearInactivePurgeTimer()
 
   if (!props.active) {
     loading.value = false
+    loadFailed.value = false
+    // 退出大图切回网格：
+    // 若当前选中的照片已经变了，立即清空旧图避免下次进入闪现；
+    // 否则等 240ms 折叠淡出完成后清空旧图并释放大图 GPU 纹理。
+    if (imageUrl.value !== null) {
+      if (props.image?.baseName !== lastLoadedBaseName) {
+        imageUrl.value = null
+        resetImageState()
+      } else {
+        clearInactiveTimer = window.setTimeout(() => {
+          clearInactiveTimer = null
+          if (!props.active) {
+            imageUrl.value = null
+            resetImageState()
+          }
+        }, 240)
+      }
+    }
     return
   }
 
   if (!props.image) {
     imageUrl.value = null
     loading.value = false
+    loadFailed.value = false
     resetImageState()
     return
   }
@@ -268,6 +385,7 @@ async function loadImage() {
   if (!targetPath) {
     imageUrl.value = null
     loading.value = false
+    loadFailed.value = true
     resetImageState()
     return
   }
@@ -276,20 +394,33 @@ async function loadImage() {
   if (!url) {
     imageUrl.value = null
     loading.value = false
+    loadFailed.value = true
     resetImageState()
     return
   }
 
-  // 已有画面时保留旧图不动，仅在解码超过 150ms 时再浮显轻量加载提示，避免每切一张就闪屏/闪转圈
-  const hasExistingImage = imageUrl.value !== null
-  if (hasExistingImage) {
+  loadFailed.value = false
+
+  // 从网格重新打开同一张还在缓存窗口内的图：无需重解码，直接对齐视口
+  if (imageUrl.value === url && naturalWidth.value > 0) {
     loading.value = false
-    loadingTimer = window.setTimeout(() => {
-      if (seq === loadSeq) loading.value = true
-    }, 150)
-  } else {
-    loading.value = true
+    updateViewportSize()
+    snapTransform(fitScale.value, 0, 0)
+    triggerPrefetch()
+    return
   }
+
+  // 从网格进入大图且目标图不同于旧图：立即清掉残留旧图，彻底杜绝打开瞬间闪过另一张图
+  if (enteringViewer && imageUrl.value !== null && imageUrl.value !== url) {
+    imageUrl.value = null
+    resetImageState()
+  }
+
+  // 延迟 150ms 再浮现加载指示器：本地常规图解码仅 10–40ms，不会闪一下转圈
+  loading.value = false
+  loadingTimer = window.setTimeout(() => {
+    if (seq === loadSeq) loading.value = true
+  }, 150)
 
   try {
     const probe = new Image()
@@ -302,22 +433,26 @@ async function loadImage() {
     if (seq !== loadSeq) return
     clearLoadingTimer()
 
-    // 切图瞬间关闭 transform 过渡一帧，避免不同分辨率图片的 fitScale 变化产生缩放跳动
-    isSwapping.value = true
+    const wasEmpty = imageUrl.value === null
+    const switchedPhoto = lastLoadedBaseName !== null && lastLoadedBaseName !== props.image.baseName
     naturalWidth.value = probe.naturalWidth
     naturalHeight.value = probe.naturalHeight
     updateViewportSize()
-    pixelScale.value = fitScale.value
-    translateX.value = 0
-    translateY.value = 0
     imageUrl.value = url
     loading.value = false
+    lastLoadedBaseName = props.image.baseName
 
-    if (swapRaf !== null) window.cancelAnimationFrame(swapRaf)
-    swapRaf = window.requestAnimationFrame(() => {
-      isSwapping.value = false
-      swapRaf = null
-    })
+    await nextTick()
+    if (seq !== loadSeq) return
+    snapTransform(fitScale.value, 0, 0)
+
+    // 首次打开或切到不同照片时给一次轻柔 GPU 淡入；同图切换 JPG/RAW 保持零闪烁原地对齐对比
+    if ((wasEmpty || switchedPhoto) && imgRef.value && !prefersReducedMotion()) {
+      imgRef.value.animate(
+        [{ opacity: wasEmpty ? 0 : 0.72 }, { opacity: 1 }],
+        { duration: wasEmpty ? 140 : 120, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+      )
+    }
 
     triggerPrefetch()
   } catch (e) {
@@ -326,6 +461,7 @@ async function loadImage() {
     console.error('Failed to load image:', e)
     imageUrl.value = null
     loading.value = false
+    loadFailed.value = true
     resetImageState()
   }
 }
@@ -339,7 +475,7 @@ watch(
 defineExpose({
   zoomIn,
   zoomOut,
-  resetTransform,
+  resetTransform: () => resetTransform(false),
   toggleOneToOne,
 })
 </script>
@@ -354,7 +490,7 @@ defineExpose({
     @mouseup="onMouseUp"
     @mouseleave="onMouseLeave"
   >
-    <!-- 顶部轻量磨砂缩放胶囊 -->
+    <!-- 顶部纯平半透明缩放胶囊（无 backdrop-filter，缩放 40MP 原图零重模糊开销） -->
     <div v-if="image && imageUrl" class="viewer-zoom-controls" @mousedown.stop>
       <button
         type="button"
@@ -370,11 +506,11 @@ defineExpose({
         type="button"
         class="zoom-scale-btn tabular-nums"
         :class="isZoomed && 'zoom-scale-btn--active'"
-        title="适应窗口 (0)"
+        title="适应窗口 (Ctrl+0)"
         aria-label="适应窗口"
-        @click="resetTransform"
+        @click="resetTransform(false)"
       >
-        {{ scalePercent }}
+        <span ref="scaleReadoutRef">{{ scalePercent }}</span>
       </button>
       <button
         type="button"
@@ -400,7 +536,7 @@ defineExpose({
       </button>
     </div>
 
-    <!-- 左右柔和翻页按钮 -->
+    <!-- 左右无框悬空柔光翻页箭头 -->
     <button
       v-if="image && canPrev"
       type="button"
@@ -410,7 +546,7 @@ defineExpose({
       @mousedown.stop
       @click.stop="emit('navigate', -1)"
     >
-      <ChevronLeft class="h-5 w-5" aria-hidden="true" />
+      <ChevronLeft class="h-6 w-6" aria-hidden="true" />
     </button>
     <button
       v-if="image && canNext"
@@ -421,13 +557,13 @@ defineExpose({
       @mousedown.stop
       @click.stop="emit('navigate', 1)"
     >
-      <ChevronRight class="h-5 w-5" aria-hidden="true" />
+      <ChevronRight class="h-6 w-6" aria-hidden="true" />
     </button>
 
     <div ref="viewportRef" class="viewer-viewport" @dblclick="onViewportDblClick">
       <template v-if="!image">
         <div class="viewer-empty-state">
-          <ImageOff class="h-14 w-14 opacity-30" aria-hidden="true" />
+          <ImageOff class="h-12 w-12 opacity-30" aria-hidden="true" />
           <p>选择图像以预览</p>
         </div>
       </template>
@@ -437,17 +573,17 @@ defineExpose({
           :src="imageUrl"
           :alt="image.baseName"
           class="viewer-img"
+          :class="{
+            'viewer-img--grab': isPanEnabled && !isDragging,
+            'viewer-img--grabbing': isPanEnabled && isDragging,
+          }"
           draggable="false"
           :style="{
             width: naturalWidth > 0 ? `${naturalWidth}px` : 'auto',
             height: naturalHeight > 0 ? `${naturalHeight}px` : 'auto',
-            maxWidth: 'none',
-            maxHeight: 'none',
-            transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${pixelScale})`,
-            transition: isDragging || isWheelZooming || isSwapping ? 'none' : 'transform 150ms ease-out',
-            cursor: isPanEnabled ? (isDragging ? 'grabbing' : 'grab') : 'default',
           }"
           @load="onImageLoad"
+          @error="() => { imageUrl = null; loadFailed = true }"
         />
         <!-- 仅当新图解码超过 150ms（例如冷解码大图 TIF）时才浮现轻量指示器，不卸载当前画面 -->
         <div v-if="loading" class="viewer-loading-pill" role="status" aria-live="polite">
@@ -457,13 +593,13 @@ defineExpose({
       </template>
       <template v-else-if="loading">
         <div class="viewer-loading">
-          <Loader2 class="h-9 w-9 animate-spin" aria-hidden="true" />
+          <Loader2 class="h-8 w-8 animate-spin" aria-hidden="true" />
           <span>加载图像…</span>
         </div>
       </template>
-      <template v-else>
+      <template v-else-if="loadFailed">
         <div class="viewer-empty-state">
-          <ImageOff class="h-14 w-14 opacity-30" aria-hidden="true" />
+          <ImageOff class="h-12 w-12 opacity-30" aria-hidden="true" />
           <p>无法加载图像</p>
         </div>
       </template>
@@ -489,13 +625,11 @@ defineExpose({
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: var(--radius-lg);
-  background: rgb(20 20 20 / 0.78);
-  border: 1px solid rgb(255 255 255 / 0.12);
-  color: #f4f4f5;
-  backdrop-filter: blur(8px);
-  box-shadow: var(--shadow-md);
-  opacity: 0.78;
+  border-radius: 7px;
+  background: rgb(20 19 17 / 0.86);
+  border: 1px solid rgb(255 244 228 / 0.12);
+  color: #f2eee6;
+  opacity: 0.82;
   transition: opacity var(--transition-fast);
 }
 
@@ -513,57 +647,65 @@ defineExpose({
   min-width: 26px;
   padding: 0 6px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 5px;
   background: transparent;
-  color: #e4e4e7;
-  font-size: 11px;
+  color: #e2dcd2;
+  font-family: var(--font-mono);
+  font-size: 12px;
   font-weight: var(--font-weight-semibold);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .zoom-btn:hover:not(:disabled),
 .zoom-ratio-btn:hover {
-  background: rgb(255 255 255 / 0.12);
+  background: rgb(255 246 232 / 0.12);
   color: #ffffff;
 }
 
+.zoom-btn:active:not(:disabled),
+.zoom-ratio-btn:active {
+  transform: scale(0.94);
+}
+
 .zoom-btn:disabled {
-  opacity: 0.35;
+  opacity: 0.32;
   cursor: not-allowed;
 }
 
 .zoom-scale-btn {
-  min-width: 46px;
+  min-width: 48px;
   height: 26px;
   padding: 0 6px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 5px;
   background: transparent;
-  color: #d4d4d8;
-  font-size: 11px;
+  color: #f2eee6;
+  font-family: var(--font-mono);
+  font-size: 12px;
   font-weight: var(--font-weight-medium);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .zoom-scale-btn:hover {
-  background: rgb(255 255 255 / 0.12);
+  background: rgb(255 246 232 / 0.12);
   color: #ffffff;
 }
 
 .zoom-scale-btn--active,
 .zoom-ratio-btn--active {
-  color: #60a5fa;
+  color: #e09a3e;
 }
 
 .zoom-divider {
   width: 1px;
-  height: 14px;
+  height: 12px;
   margin: 0 2px;
-  background: rgb(255 255 255 / 0.16);
+  background: rgb(255 244 228 / 0.16);
 }
 
+/* Borderless Floating Edge Chevrons */
 .nav-arrow {
   position: absolute;
   top: 50%;
@@ -572,35 +714,44 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 42px;
+  height: 68px;
   padding: 0;
-  border: 1px solid rgb(255 255 255 / 0.12);
-  border-radius: 999px;
-  background: rgb(0 0 0 / 0.45);
-  color: #f4f4f5;
-  backdrop-filter: blur(6px);
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  filter: drop-shadow(0 1px 5px rgb(255 252 246 / 0.92));
   cursor: pointer;
   opacity: 0;
-  transition: opacity var(--transition-fast), background var(--transition-fast);
+  transition: opacity 180ms ease, transform 180ms var(--ease-out-expo);
+}
+
+:global(.dark) .nav-arrow {
+  color: #f0ece4;
+  filter: drop-shadow(0 2px 7px rgb(0 0 0 / 0.72));
 }
 
 .image-viewer:hover .nav-arrow,
 .nav-arrow:focus-visible {
-  opacity: 0.82;
+  opacity: 0.72;
 }
 
 .nav-arrow:hover {
   opacity: 1 !important;
-  background: rgb(0 0 0 / 0.72);
+  transform: translateY(-50%) scale(1.08);
+}
+
+.nav-arrow:active {
+  transform: translateY(-50%) scale(0.96);
 }
 
 .nav-arrow--left {
-  left: 14px;
+  left: 10px;
 }
 
 .nav-arrow--right {
-  right: 14px;
+  right: 10px;
 }
 
 .viewer-empty-state,
@@ -611,7 +762,7 @@ defineExpose({
   justify-content: center;
   gap: var(--spacing-md);
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: 13.5px;
 }
 
 .viewer-loading-pill {
@@ -623,13 +774,12 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
+  padding: 6px 12px;
   border-radius: 999px;
-  background: rgb(20 20 20 / 0.78);
-  border: 1px solid rgb(255 255 255 / 0.12);
-  color: #f4f4f5;
-  font-size: 11px;
-  backdrop-filter: blur(8px);
+  background: rgb(20 19 17 / 0.88);
+  border: 1px solid rgb(255 244 228 / 0.12);
+  color: #f2eee6;
+  font-size: 12px;
   pointer-events: none;
 }
 
@@ -644,9 +794,21 @@ defineExpose({
 
 .viewer-img {
   display: block;
+  max-width: none;
+  max-height: none;
+  border-radius: 3px;
   box-shadow: var(--shadow-lg);
   flex-shrink: 0;
   transform-origin: center center;
   will-change: transform;
+  cursor: default;
+}
+
+.viewer-img--grab {
+  cursor: grab;
+}
+
+.viewer-img--grabbing {
+  cursor: grabbing;
 }
 </style>

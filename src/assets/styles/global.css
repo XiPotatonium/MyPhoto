@@ -4,8 +4,9 @@
 @custom-variant dark (&:is(.dark *));
 
 /* ============================================
-   MYPHOTO NEUTRAL STUDIO THEME (Tailwind v4)
-   Zero-chroma neutral grays for accurate photo review
+   MYPHOTO SILVER HALIDE · FLAT PRECISION THEME
+   Subtle warm darkroom / fiber-paper palette,
+   zero skeuomorphic bevels, 1.5px crisp icons
    ============================================ */
 
 @font-face {
@@ -51,6 +52,11 @@ body {
   overflow: hidden;
 }
 
+/* Unified refined desktop 1.5px icon stroke across all Lucide icons */
+svg.lucide {
+  stroke-width: 1.5;
+}
+
 /* --------------------------------------------
    Form Elements & Focus Accessibility
    -------------------------------------------- */
@@ -64,10 +70,11 @@ button:not([data-slot="button"]) {
 button:focus-visible,
 [role="button"]:focus-visible,
 [role="menuitem"]:focus-visible,
+[role="menuitemradio"]:focus-visible,
 [role="gridcell"]:focus-visible,
 a:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: -2px;
+  outline: 1.5px solid var(--ring);
+  outline-offset: -1.5px;
 }
 
 input, select, textarea {
@@ -77,29 +84,36 @@ input, select, textarea {
 }
 
 /* --------------------------------------------
-   Custom Scrollbar
+   Custom Theme-Aware Scrollbars (WebView2 / Chromium)
+   Do NOT set standard scrollbar-width/scrollbar-color on *,
+   as Chromium 121+ disables ::-webkit-scrollbar when those are set.
    -------------------------------------------- */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 4px;
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--muted-foreground);
-}
-
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* --------------------------------------------
@@ -122,8 +136,8 @@ input, select, textarea {
   --radius-xl: calc(var(--radius) + 4px);
   --radius-2xl: calc(var(--radius) + 8px);
 
-  --animate-in: fade-in 0.18s ease-out;
-  --animate-out: fade-out 0.14s ease-out;
+  --animate-in: fade-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-out: fade-out 0.12s ease-out;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -147,79 +161,120 @@ input, select, textarea {
 }
 
 /* --------------------------------------------
-   Light Theme — Neutral Studio (chroma = 0)
+   Light Theme — Warm Archival Fiber Paper
    -------------------------------------------- */
 :root {
+  color-scheme: light;
+
   --radius: 0.5rem;
-  --background: #f3f3f3;
-  --foreground: #141414;
-  --surface-chrome: #fafafa;
-  --surface-panel: #ffffff;
-  --surface-tile: #e9e9e9;
-  --surface-elevated: #ebebeb;
+  --background: #f3f0ea;
+  --foreground: #1d1a16;
+  --fg-dim: #787066;
 
-  --card: #ffffff;
-  --card-foreground: #141414;
-  --popover: #ffffff;
-  --popover-foreground: #141414;
+  --surface-chrome: #f8f6f1;
+  --surface-panel: #fbfaf6;
+  --surface-tile: rgb(36 30 22 / 0.042);
+  --surface-subtle: rgb(36 30 22 / 0.036);
+  --surface-hover: rgb(36 30 22 / 0.068);
+  --surface-active: rgb(36 30 22 / 0.10);
+  --surface-elevated: rgb(36 30 22 / 0.045);
 
-  --primary: #18181b;
-  --primary-foreground: #fafafa;
-  --secondary: #ebebeb;
-  --secondary-foreground: #141414;
-  --muted: #ebebeb;
-  --muted-foreground: #595959;
-  --accent: #e5e5e5;
-  --accent-foreground: #141414;
+  --card: #fbfaf6;
+  --card-foreground: #1d1a16;
+  --popover: rgb(252 250 246 / 0.96);
+  --popover-foreground: #1d1a16;
+  --dialog: #fbfaf6;
 
-  --selection-accent: #2563eb;
-  --selection-soft: rgb(37 99 235 / 0.11);
-  --destructive: #dc2626;
+  --primary: #1f1c18;
+  --primary-foreground: #faf7f0;
+  --primary-hover: #302c26;
+
+  --secondary: rgb(36 30 22 / 0.045);
+  --secondary-foreground: #1d1a16;
+  --muted: rgb(36 30 22 / 0.045);
+  --muted-foreground: #5a534a;
+  --accent: rgb(36 30 22 / 0.068);
+  --accent-foreground: #1d1a16;
+
+  /* Restrained Kodak edge-code warm amber accent */
+  --selection-accent: #b56c18;
+  --selection-soft: rgb(181 108 24 / 0.11);
+  --selection-border-amber: rgb(181 108 24 / 0.40);
+  --photo-select-border: #1d1a16;
+  --photo-select-halo: 0 0 0 2px rgb(181 108 24 / 0.24), 0 6px 16px -6px rgb(35 28 18 / 0.24);
+  --photo-shadow: 0 3px 10px -4px rgb(35 28 18 / 0.16);
+
+  --destructive: #c6362e;
   --destructive-foreground: #ffffff;
-  --destructive-soft: rgb(220 38 38 / 0.09);
+  --destructive-soft: rgb(198 54 46 / 0.10);
 
-  --border: rgb(0 0 0 / 0.08);
-  --border-strong: rgb(0 0 0 / 0.15);
-  --input: rgb(0 0 0 / 0.15);
-  --ring: #2563eb;
+  --border: rgb(36 30 22 / 0.085);
+  --border-strong: rgb(36 30 22 / 0.145);
+  --input: rgb(36 30 22 / 0.14);
+  --input-bg: #ffffff;
+  --input-bg-focus: #ffffff;
+  --ring: #b56c18;
+
+  --scrollbar-thumb: rgb(36 30 22 / 0.18);
+  --scrollbar-thumb-hover: rgb(36 30 22 / 0.35);
+  --grain-opacity: 0.018;
 }
 
 /* --------------------------------------------
-   Dark Theme — Neutral Studio (chroma = 0)
-   Eliminates cool slate cast for true color grading
+   Dark Theme — Silver Halide Darkroom
    -------------------------------------------- */
 .dark {
-  --background: #0b0b0b;
-  --foreground: #f4f4f5;
-  --surface-chrome: #131313;
-  --surface-panel: #171717;
-  --surface-tile: #141414;
-  --surface-elevated: #202020;
+  color-scheme: dark;
 
-  --card: #171717;
-  --card-foreground: #f4f4f5;
-  --popover: #1c1c1e;
-  --popover-foreground: #f4f4f5;
+  --background: #0f0e0d;
+  --foreground: #f2eee6;
+  --fg-dim: #888176;
 
-  --primary: #f4f4f5;
-  --primary-foreground: #111111;
-  --secondary: #202020;
-  --secondary-foreground: #f4f4f5;
-  --muted: #202020;
-  --muted-foreground: #9a9aa0;
-  --accent: #262626;
-  --accent-foreground: #f4f4f5;
+  --surface-chrome: #151412;
+  --surface-panel: #171614;
+  --surface-tile: rgb(255 246 232 / 0.036);
+  --surface-subtle: rgb(255 246 232 / 0.038);
+  --surface-hover: rgb(255 246 232 / 0.072);
+  --surface-active: rgb(255 246 232 / 0.105);
+  --surface-elevated: rgb(255 246 232 / 0.048);
 
-  --selection-accent: #3b82f6;
-  --selection-soft: rgb(59 130 246 / 0.16);
-  --destructive: #ef4444;
+  --card: #171614;
+  --card-foreground: #f2eee6;
+  --popover: rgb(25 24 22 / 0.94);
+  --popover-foreground: #f2eee6;
+  --dialog: #191816;
+
+  --primary: #ebe5db;
+  --primary-foreground: #151412;
+  --primary-hover: #f5f0e8;
+
+  --secondary: rgb(255 246 232 / 0.048);
+  --secondary-foreground: #f2eee6;
+  --muted: rgb(255 246 232 / 0.048);
+  --muted-foreground: #aea79c;
+  --accent: rgb(255 246 232 / 0.072);
+  --accent-foreground: #f0ece4;
+
+  --selection-accent: #e09a3e;
+  --selection-soft: rgb(224 154 62 / 0.14);
+  --selection-border-amber: rgb(224 154 62 / 0.45);
+  --photo-select-border: rgb(242 236 225 / 0.90);
+  --photo-select-halo: 0 0 0 1px rgb(224 154 62 / 0.32), 0 8px 18px -8px rgb(0 0 0 / 0.78);
+  --photo-shadow: 0 4px 12px -5px rgb(0 0 0 / 0.65);
+
+  --destructive: #c83e36;
   --destructive-foreground: #ffffff;
-  --destructive-soft: rgb(239 68 68 / 0.12);
+  --destructive-soft: rgb(200 62 54 / 0.14);
 
-  --border: rgb(255 255 255 / 0.08);
-  --border-strong: rgb(255 255 255 / 0.15);
-  --input: rgb(255 255 255 / 0.14);
-  --ring: #3b82f6;
+  --border: rgb(255 244 228 / 0.075);
+  --border-strong: rgb(255 244 228 / 0.135);
+  --input: rgb(255 244 228 / 0.11);
+  --input-bg: rgb(255 246 232 / 0.032);
+  --input-bg-focus: rgb(255 246 232 / 0.055);
+  --ring: #e09a3e;
+
+  --scrollbar-thumb: rgb(255 244 228 / 0.16);
+  --scrollbar-thumb-hover: rgb(255 244 228 / 0.32);
 }
 
 /* --------------------------------------------
@@ -237,7 +292,7 @@ input, select, textarea {
 
 @layer utilities {
   .focus-ring {
-    @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+    @apply outline-none ring-2 ring-ring/40 ring-offset-2 ring-offset-background;
   }
 
   .tabular-nums {

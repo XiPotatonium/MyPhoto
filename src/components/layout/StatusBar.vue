@@ -50,7 +50,7 @@ const selectionText = computed(() => {
 .status-bar {
   flex: 0 0 var(--statusbar-height);
   height: var(--statusbar-height);
-  padding: 0 12px;
+  padding: 0 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -58,7 +58,7 @@ const selectionText = computed(() => {
   background: var(--surface-chrome);
   border-top: 1px solid var(--border);
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   user-select: none;
 }
 
@@ -77,10 +77,12 @@ const selectionText = computed(() => {
 }
 
 .status-sep {
-  opacity: 0.45;
+  opacity: 0.5;
 }
 
 .status-selection {
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--foreground);
   font-weight: var(--font-weight-medium);
   overflow: hidden;
@@ -95,7 +97,7 @@ const selectionText = computed(() => {
 }
 
 .status-hint {
-  opacity: 0.75;
+  color: var(--fg-dim);
 }
 
 @media (max-width: 640px) {

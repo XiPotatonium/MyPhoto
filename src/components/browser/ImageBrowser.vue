@@ -208,15 +208,21 @@ const entries = computed<BrowserEntry[]>(() => [
    最后把 S 夹在 [S_MIN, S_MAX]：单列或极窄窗口时宁可居中留白，
    也不把图标拉过 260px 或压到 160px 以下。左右 padding 恒为 P，天然对称。
    ------------------------------------------------------------------ */
-const GRID_GAP = 8
-const GRID_PADDING = 8
-const GRID_CHROME = 12
-const GRID_SIZE_MAX = 260 // 现有边长，作为最大边长
-const GRID_SIZE_MIN = 160 // 最小边长：低于它就减列而不是继续缩小
+const GRID_GAP = 14
+const GRID_PADDING = 16
+const GRID_CHROME = 8
+const GRID_SIZE_MAX = 256
+const GRID_SIZE_MIN = 160
 
 const gridMetrics = computed(() => {
   const W = containerWidth.value
-  if (W <= 0) return { columns: 4, thumbSize: GRID_SIZE_MAX }
+  if (W <= 0) {
+    return {
+      columns: 4,
+      thumbSize: GRID_SIZE_MAX,
+      stageHeight: Math.round(GRID_SIZE_MAX * 0.75),
+    }
+  }
 
   const usable = W - GRID_PADDING * 2
   let columns = Math.max(
@@ -230,14 +236,9 @@ const gridMetrics = computed(() => {
     columns -= 1
   }
   thumbSize = Math.min(GRID_SIZE_MAX, Math.max(GRID_SIZE_MIN, thumbSize))
-  return { columns, thumbSize }
+  const stageHeight = Math.round(thumbSize * 0.75)
+  return { columns, thumbSize, stageHeight }
 })
-
-// 当前模式下的缩略图边长：grid 弹性、strip 紧凑 92px
-const STRIP_THUMB_SIZE = 92
-const currentThumbnailSize = computed(() => (
-  props.mode === 'grid' ? gridMetrics.value.thumbSize : STRIP_THUMB_SIZE
-))
 
 // 每行显示的条目数（行分组、键盘导航、框选定位都基于它）
 const itemsPerRow = computed(() => gridMetrics.value.columns)
@@ -248,10 +249,13 @@ const rowStyle = computed(() => ({
   gridTemplateColumns: `repeat(${gridMetrics.value.columns}, minmax(0, 1fr))`,
 }))
 
-// 把弹性边长下发到子组件，覆盖 variables.css 里固定的 --thumbnail-size-large
+// 把弹性尺寸与 4:3 无灰盒舞台高度下发到子组件
 const gridStyle = computed(() => (
   props.mode === 'grid'
-    ? { '--thumbnail-size-large': `${gridMetrics.value.thumbSize}px` }
+    ? {
+        '--thumbnail-size-large': `${gridMetrics.value.thumbSize}px`,
+        '--thumbnail-stage-height': `${gridMetrics.value.stageHeight}px`,
+      }
     : {}
 ))
 
@@ -400,14 +404,13 @@ function onStripItemClick(item: StripCell, e: MouseEvent) {
   nextTick(() => ensureIndexVisible(item.globalIndex))
 }
 
-// 计算行高度
-// thumbnail + 24(label区) + 4(border*2) + 8(行间距)
+// 计算行高度：stageHeight + 4(top) + 8(label gap) + 18(label) + 4(bottom) + GRID_GAP(row margin)
 const rowHeight = computed(() => {
-  return currentThumbnailSize.value + 24 + 4 + 8
+  return gridMetrics.value.stageHeight + 34 + GRID_GAP
 })
 
-// Strip 模式下单个缩略图的水平宽度 (thumbnail-size + padding*2 + border*2)
-const stripItemWidth = STRIP_THUMB_SIZE + 12
+// Strip 模式下单个缩略图的精确水平步距（与 ImageThumbnail / FolderThumbnail 的 98px 对齐）
+const stripItemWidth = 98
 
 // 同步目录统计到状态栏
 watch(
@@ -998,13 +1001,23 @@ watch(() => props.mode, (newMode) => {
 // 用外层 offsetWidth 会把滚动条那 ~15px 算进可用宽度，导致最后一张卡片溢出。
 const browserEl = ref<HTMLElement | null>(null)
 let resizeObserver: ResizeObserver | null = null
+let resizeRafId: number | null = null
 
 function measureGridWidth() {
+  if (props.mode !== 'grid') return
   const scrollerEl = gridScrollerRef.value?.$el as HTMLElement | undefined
   const width = scrollerEl?.clientWidth ?? browserEl.value?.clientWidth ?? 0
   if (width > 0 && width !== containerWidth.value) {
     containerWidth.value = width
   }
+}
+
+function scheduleMeasureGridWidth() {
+  if (props.mode !== 'grid' || resizeRafId !== null) return
+  resizeRafId = window.requestAnimationFrame(() => {
+    resizeRafId = null
+    measureGridWidth()
+  })
 }
 
 // 目录内容 / 模式切换会决定滚动条是否出现，DOM 稳定后重新量一次
@@ -1166,7 +1179,7 @@ function onKeyDown(e: KeyboardEvent) {
 onMounted(() => {
   if (browserEl.value) {
     measureGridWidth()
-    resizeObserver = new ResizeObserver(() => measureGridWidth())
+    resizeObserver = new ResizeObserver(() => scheduleMeasureGridWidth())
     resizeObserver.observe(browserEl.value)
   }
   window.addEventListener('keydown', onKeyDown)
@@ -1177,6 +1190,7 @@ onUnmounted(() => {
   prefetchedThumbImages = []
   if (exifDialogVisible.value) appState.setModalOpen(false)
   if (hdrDialogVisible.value) appState.setModalOpen(false)
+  if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId)
   if (resizeObserver) {
     resizeObserver.disconnect()
   }
@@ -1398,6 +1412,7 @@ defineExpose({
       class="strip-scroller"
       :items="stripItems"
       :item-size="stripItemWidth"
+      :buffer="400"
       key-field="key"
       direction="horizontal"
       v-slot="{ item }"
@@ -1510,24 +1525,31 @@ defineExpose({
   font-size: var(--font-size-sm);
 }
 
-/* 空状态里的「打开目录」按钮（目录树移除后的主要入口） */
+/* 空状态里的「打开目录」按钮 */
 .open-folder-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   margin-top: var(--spacing-md);
-  padding: 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
-  background: var(--secondary);
+  height: 36px;
+  padding: 0 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-subtle);
   color: var(--foreground);
-  font-size: var(--font-size-sm);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
   cursor: pointer;
-  transition: background var(--transition-fast);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast);
 }
 
 .open-folder-btn:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
+}
+
+.open-folder-btn:active {
+  background: var(--surface-active);
+  transform: scale(0.97);
 }
 
 /* Grid 模式滚动器：用 flex 分配剩余高度而不是写死 100% */
@@ -1537,30 +1559,48 @@ defineExpose({
 }
 
 .scroller :deep(.vue-recycle-scroller__item-wrapper) {
-  padding: var(--spacing-sm) 0;
+  padding: 16px 0;
 }
 
-/* 等宽列：列数由 gridMetrics 计算，列宽 = (W - 2P - (n-1)G) / n。
-   卡片撑满列，内部正方形取 min(100%, 弹性边长)，所以满行左右都只留 8px。 */
+/* 等宽列：列数由 gridMetrics 计算，满行左右对称留白 16px */
 .thumbnail-row {
   display: grid;
-  gap: var(--spacing-sm);
-  padding: 0 var(--spacing-sm);
-  margin-bottom: var(--spacing-sm);
+  gap: 14px;
+  padding: 0 16px;
+  margin-bottom: 14px;
   width: 100%;
 }
 
-/* Strip 模式：横向紧凑胶片条 */
+/* Strip 模式：横向紧凑暗房胶片条，滚动条常态隐形、悬停柔显 */
 .strip-scroller {
   flex: 1 1 0;
   min-height: 0;
   background: var(--surface-chrome);
 }
 
+.strip-scroller::-webkit-scrollbar {
+  height: 5px;
+}
+
+.strip-scroller::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.strip-scroller:hover::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+}
+
+.strip-scroller:hover::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
 .strip-scroller :deep(.vue-recycle-scroller__item-wrapper) {
+  padding: 0;
+}
+
+.strip-scroller :deep(.vue-recycle-scroller__item-view) {
   display: flex;
   align-items: center;
-  padding: 6px 8px;
 }
 
 /* 拖拽选择框 */
@@ -1569,7 +1609,7 @@ defineExpose({
   pointer-events: none;
   border: 1.5px solid var(--selection-accent);
   background: var(--selection-soft);
-  border-radius: 4px;
+  border-radius: 5px;
   z-index: 100;
 }
 </style>

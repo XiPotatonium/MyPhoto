@@ -474,13 +474,13 @@ onUnmounted(() => {
   flex-direction: column;
 }
 
-/* 右侧面板槽位：独立于主列，完全消除负 margin 与遮挡胶片条问题 */
+/* 右侧面板槽位：独立于主列，丝滑展开 */
 .right-panel-slot {
   flex: 0 0 auto;
   width: 0;
   height: 100%;
   overflow: hidden;
-  transition: width 220ms cubic-bezier(0.2, 0, 0, 1);
+  transition: width 210ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .right-panel-slot--open {
@@ -496,7 +496,7 @@ onUnmounted(() => {
   flex-direction: column;
   background: var(--background);
   opacity: 0;
-  transition: flex-grow 260ms cubic-bezier(0.2, 0, 0, 1), opacity 200ms ease;
+  transition: flex-grow 240ms cubic-bezier(0.2, 0, 0, 1), opacity 180ms ease;
 }
 
 .viewer-area--active {
@@ -510,8 +510,8 @@ onUnmounted(() => {
   min-height: 0;
   overflow: hidden;
   background: var(--background);
-  transition: flex-grow 260ms cubic-bezier(0.2, 0, 0, 1),
-              flex-basis 260ms cubic-bezier(0.2, 0, 0, 1);
+  transition: flex-grow 240ms cubic-bezier(0.2, 0, 0, 1),
+              flex-basis 240ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .browser-area--strip {

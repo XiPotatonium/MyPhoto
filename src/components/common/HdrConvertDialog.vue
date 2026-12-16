@@ -40,16 +40,16 @@ function handleOpenChange(open: boolean) {
   <Dialog :open="visible" @update:open="handleOpenChange">
     <DialogContent
       :show-close-button="false"
-      class="sm:max-w-[540px] p-0 overflow-hidden hdr-dialog"
+      class="sm:max-w-[520px] p-0 gap-0 overflow-hidden hdr-dialog"
     >
-      <DialogHeader class="px-6 pt-5 pb-4">
-        <div class="flex items-center gap-3">
+      <DialogHeader class="px-5 pt-4 pb-3.5 border-b border-border">
+        <div class="flex items-center gap-2.5">
           <div class="hdr-dialog-icon">
-            <Sparkles class="h-5 w-5" />
+            <Sparkles class="h-4 w-4" aria-hidden="true" />
           </div>
           <div class="flex flex-col gap-0.5">
-            <DialogTitle>转换为 HDR</DialogTitle>
-            <DialogDescription>
+            <DialogTitle class="text-[15px] font-semibold tracking-tight">转换为 HDR</DialogTitle>
+            <DialogDescription class="text-[13px] leading-relaxed text-muted-foreground">
               把选中的 TIF / BMP 转换为同目录下的 HDR JPG（Ultra HDR），
               SDR 显示效果与原图保持一致
             </DialogDescription>
@@ -100,12 +100,12 @@ function handleOpenChange(open: boolean) {
         </template>
       </div>
 
-      <DialogFooter class="px-6 py-4 border-t border-border bg-muted/30">
+      <DialogFooter class="px-5 py-3.5 border-t border-border bg-[var(--surface-subtle)] flex items-center justify-end gap-2">
         <Button variant="outline" :disabled="loading" @click="emit('cancel')">
           取消
         </Button>
         <Button :disabled="!canConfirm" @click="emit('confirm')">
-          <Sparkles class="mr-2 h-4 w-4" />
+          <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
           开始转换
         </Button>
       </DialogFooter>
@@ -118,17 +118,16 @@ function handleOpenChange(open: boolean) {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
   border-radius: var(--radius-md);
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  color: var(--foreground);
+  background: var(--selection-soft);
+  color: var(--selection-accent);
 }
 
 .hdr-dialog-body {
-  padding: 0 24px 20px;
+  padding: 16px 20px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -141,7 +140,7 @@ function handleOpenChange(open: boolean) {
   gap: 10px;
   padding: 24px 0;
   color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  font-size: 13px;
 }
 
 .hdr-summary {
@@ -150,8 +149,8 @@ function handleOpenChange(open: boolean) {
   gap: 6px;
   padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 2px);
-  background: var(--secondary);
+  border-radius: 7px;
+  background: var(--surface-subtle);
 }
 
 .hdr-summary-row {
@@ -159,7 +158,7 @@ function handleOpenChange(open: boolean) {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  font-size: var(--font-size-sm);
+  font-size: 13px;
 }
 
 .hdr-summary-label {
@@ -167,13 +166,14 @@ function handleOpenChange(open: boolean) {
 }
 
 .hdr-summary-value {
+  font-family: var(--font-mono);
   font-weight: var(--font-weight-semibold);
   font-variant-numeric: tabular-nums;
   color: var(--foreground);
 }
 
 .hdr-summary-value--ok {
-  color: var(--primary);
+  color: var(--selection-accent);
 }
 
 .hdr-summary-value--muted {
@@ -182,8 +182,9 @@ function handleOpenChange(open: boolean) {
 
 .hdr-note {
   padding: 8px 12px;
-  border-radius: calc(var(--radius) - 2px);
-  background: var(--muted);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
 }
 
 .hdr-note-title {

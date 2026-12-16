@@ -139,12 +139,13 @@ onBeforeUnmount(() => {
 .context-menu {
   position: fixed;
   min-width: 196px;
-  padding: var(--spacing-xs);
+  padding: 4px;
   background: var(--popover);
   color: var(--popover-foreground);
-  border: 1px solid var(--border-strong);
+  border: none;
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-dialog);
+  backdrop-filter: blur(16px);
   z-index: var(--z-popover);
   outline: none;
 }
@@ -162,20 +163,25 @@ onBeforeUnmount(() => {
   width: 100%;
   padding: 7px 10px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
   color: var(--popover-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .context-menu-item:hover,
 .context-menu-item:focus-visible {
-  background: var(--accent);
-  color: var(--accent-foreground);
+  background: var(--surface-hover);
+  color: var(--foreground);
+}
+
+.context-menu-item:active {
+  background: var(--surface-active);
+  transform: scale(0.985);
 }
 
 .context-menu-item--danger {
@@ -192,7 +198,7 @@ onBeforeUnmount(() => {
   width: 14px;
   height: 14px;
   flex-shrink: 0;
-  opacity: 0.82;
+  opacity: 0.8;
 }
 
 .context-menu-label {
@@ -200,24 +206,24 @@ onBeforeUnmount(() => {
 }
 
 .context-menu-shortcut {
-  font-size: 11px;
-  color: var(--muted-foreground);
-  opacity: 0.8;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--fg-dim);
 }
 
 .context-menu-item--danger .context-menu-shortcut {
   color: inherit;
-  opacity: 0.72;
+  opacity: 0.7;
 }
 
 .menu-enter-active,
 .menu-leave-active {
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity 140ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
 }
 
 .menu-enter-from,
 .menu-leave-to {
   opacity: 0;
-  transform: scale(0.96);
+  transform: scale(0.97) translateY(-3px);
 }
 </style>

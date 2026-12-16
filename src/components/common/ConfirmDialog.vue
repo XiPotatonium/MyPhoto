@@ -33,30 +33,28 @@ function handleOpenChange(open: boolean) {
   <Dialog :open="visible" @update:open="handleOpenChange">
     <DialogContent
       :show-close-button="false"
-      class="sm:max-w-[440px] p-0 overflow-hidden confirm-dialog"
+      class="sm:max-w-[432px] p-0 gap-0 overflow-hidden confirm-dialog"
     >
-      <!-- Header -->
-      <DialogHeader class="px-6 pt-6 pb-4 flex flex-col gap-2">
-        <div class="flex items-center gap-3">
-          <div class="flex items-center justify-center w-10 h-10 rounded-md bg-destructive text-destructive-foreground shrink-0">
-            <AlertTriangle class="h-5 w-5" />
+      <DialogHeader class="px-5 pt-5 pb-4 flex flex-col gap-2">
+        <div class="flex items-center gap-2.5">
+          <div class="flex items-center justify-center w-7 h-7 rounded-md bg-[var(--destructive-soft)] text-destructive shrink-0">
+            <AlertTriangle class="h-4 w-4" aria-hidden="true" />
           </div>
-          <DialogTitle>{{ title }}</DialogTitle>
+          <DialogTitle class="text-[15px] font-semibold tracking-tight">{{ title }}</DialogTitle>
         </div>
-        <DialogDescription class="ml-[52px] leading-relaxed">
+        <DialogDescription class="text-[13px] leading-relaxed text-muted-foreground">
           {{ message }}
         </DialogDescription>
       </DialogHeader>
 
-      <!-- 底部按钮 -->
-      <DialogFooter class="px-6 pb-6 pt-2">
+      <DialogFooter class="px-5 py-3.5 border-t border-border bg-[var(--surface-subtle)] flex items-center justify-end gap-2">
         <Button variant="outline" @click="emit('cancel')">
           取消
         </Button>
         <Button
           v-for="opt in options"
           :key="opt.value"
-          variant="destructive"
+          :variant="opt.value === 'all' ? 'destructive' : 'outline'"
           @click="emit('confirm', opt.value)"
         >
           {{ opt.label }}

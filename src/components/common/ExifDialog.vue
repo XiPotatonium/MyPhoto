@@ -346,24 +346,24 @@ defineExpose({ loading, reset })
   <Dialog :open="visible" @update:open="(open) => !open && handleCancel()">
     <DialogContent
       :show-close-button="false"
-      class="sm:max-w-[680px] p-0 overflow-hidden exif-dialog"
+      class="sm:max-w-[660px] p-0 gap-0 overflow-hidden exif-dialog"
     >
       <!-- Header -->
-      <DialogHeader class="px-6 pt-5 pb-4 border-b border-border">
-        <div class="flex items-center gap-3">
-          <div class="flex items-center justify-center w-10 h-10 rounded-md bg-secondary text-foreground border border-border shrink-0">
-            <FileEdit class="h-5 w-5" aria-hidden="true" />
+      <DialogHeader class="px-5 pt-4 pb-3.5 border-b border-border">
+        <div class="flex items-center gap-2.5">
+          <div class="flex items-center justify-center w-7 h-7 rounded-md bg-[var(--selection-soft)] text-[var(--selection-accent)] shrink-0">
+            <FileEdit class="h-4 w-4" aria-hidden="true" />
           </div>
           <div class="flex flex-col gap-0.5 min-w-0">
-            <DialogTitle>修改 EXIF 信息</DialogTitle>
-            <DialogDescription>{{ dialogSubtitle }}</DialogDescription>
+            <DialogTitle class="text-[15px] font-semibold tracking-tight">修改 EXIF 信息</DialogTitle>
+            <DialogDescription class="text-[13px] text-muted-foreground">{{ dialogSubtitle }}</DialogDescription>
           </div>
         </div>
       </DialogHeader>
 
       <!-- Form body -->
       <form class="contents" @submit.prevent="handleConfirm">
-        <div class="px-6 py-5 grid grid-cols-2 gap-x-4 gap-y-4">
+        <div class="px-5 py-4 grid grid-cols-2 gap-x-4 gap-y-3.5">
           <!-- 拍摄时间 -->
           <Field :data-invalid="showError('datetime', isValidDatetime) || undefined">
             <FieldLabel for="exif-datetime" class="flex items-center gap-1.5">
@@ -378,7 +378,7 @@ defineExpose({ loading, reset })
               :disabled="loading"
               :aria-invalid="showError('datetime', isValidDatetime)"
               :aria-describedby="showError('datetime', isValidDatetime) ? 'exif-datetime-err' : undefined"
-              :class="showError('datetime', isValidDatetime) ? 'border-destructive focus-visible:ring-destructive' : ''"
+              class="font-mono"
               @blur="touched.datetime = true"
             />
             <FieldError v-if="showError('datetime', isValidDatetime)" id="exif-datetime-err">
@@ -445,7 +445,7 @@ defineExpose({ loading, reset })
               :disabled="loading"
               :aria-invalid="showError('focalLength', isValidFocalLength)"
               :aria-describedby="showError('focalLength', isValidFocalLength) ? 'exif-focal-err' : undefined"
-              :class="showError('focalLength', isValidFocalLength) ? 'border-destructive focus-visible:ring-destructive' : ''"
+              class="font-mono"
               @blur="touched.focalLength = true"
             />
             <FieldError v-if="showError('focalLength', isValidFocalLength)" id="exif-focal-err">
@@ -467,7 +467,7 @@ defineExpose({ loading, reset })
               :disabled="loading"
               :aria-invalid="showError('aperture', isValidAperture)"
               :aria-describedby="showError('aperture', isValidAperture) ? 'exif-aperture-err' : undefined"
-              :class="showError('aperture', isValidAperture) ? 'border-destructive focus-visible:ring-destructive' : ''"
+              class="font-mono"
               @blur="touched.aperture = true"
             />
             <FieldError v-if="showError('aperture', isValidAperture)" id="exif-aperture-err">
@@ -489,7 +489,7 @@ defineExpose({ loading, reset })
               :disabled="loading"
               :aria-invalid="showError('shutterSpeed', isValidShutterSpeed)"
               :aria-describedby="showError('shutterSpeed', isValidShutterSpeed) ? 'exif-shutter-err' : undefined"
-              :class="showError('shutterSpeed', isValidShutterSpeed) ? 'border-destructive focus-visible:ring-destructive' : ''"
+              class="font-mono"
               @blur="touched.shutterSpeed = true"
             />
             <FieldError v-if="showError('shutterSpeed', isValidShutterSpeed)" id="exif-shutter-err">
@@ -511,7 +511,7 @@ defineExpose({ loading, reset })
               :disabled="loading"
               :aria-invalid="showError('iso', isValidIso)"
               :aria-describedby="showError('iso', isValidIso) ? 'exif-iso-err' : undefined"
-              :class="showError('iso', isValidIso) ? 'border-destructive focus-visible:ring-destructive' : ''"
+              class="font-mono"
               @blur="touched.iso = true"
             />
             <FieldError v-if="showError('iso', isValidIso)" id="exif-iso-err">
@@ -545,10 +545,9 @@ defineExpose({ loading, reset })
                 type="text"
                 :placeholder="placeholderFor('latitude', '例如: 39.9042')"
                 :disabled="loading"
-                class="pr-9"
+                class="pr-9 font-mono"
                 :aria-invalid="showError('latitude', isValidLatitude)"
                 :aria-describedby="showError('latitude', isValidLatitude) ? 'exif-lat-err' : undefined"
-                :class="showError('latitude', isValidLatitude) ? 'border-destructive focus-visible:ring-destructive' : ''"
                 @blur="touched.latitude = true"
               />
               <span class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground font-medium pointer-events-none">
@@ -573,10 +572,9 @@ defineExpose({ loading, reset })
                 type="text"
                 :placeholder="placeholderFor('longitude', '例如: 116.4074')"
                 :disabled="loading"
-                class="pr-9"
+                class="pr-9 font-mono"
                 :aria-invalid="showError('longitude', isValidLongitude)"
                 :aria-describedby="showError('longitude', isValidLongitude) ? 'exif-lng-err' : undefined"
-                :class="showError('longitude', isValidLongitude) ? 'border-destructive focus-visible:ring-destructive' : ''"
                 @blur="touched.longitude = true"
               />
               <span class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground font-medium pointer-events-none">
@@ -590,11 +588,11 @@ defineExpose({ loading, reset })
         </div>
 
         <!-- Footer -->
-        <DialogFooter class="px-6 py-4 border-t border-border bg-muted/40 flex items-center justify-between sm:justify-between">
-          <p v-if="submitNotice" role="alert" class="text-xs text-destructive">
+        <DialogFooter class="px-5 py-3.5 border-t border-border bg-[var(--surface-subtle)] flex items-center justify-between sm:justify-between">
+          <p v-if="submitNotice" role="alert" class="text-[13px] text-destructive">
             {{ submitNotice }}
           </p>
-          <p v-else class="text-xs text-muted-foreground tabular-nums">
+          <p v-else class="text-[12.5px] text-muted-foreground tabular-nums">
             {{ changedCount > 0 ? `已修改 ${changedCount} 项字段` : '仅写入已修改的字段' }}
           </p>
           <div class="flex items-center gap-2">
@@ -610,8 +608,8 @@ defineExpose({ loading, reset })
               type="submit"
               :disabled="loading"
             >
-              <Loader2 v-if="loading" class="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
-              <FileEdit v-else class="mr-2 h-4 w-4" aria-hidden="true" />
+              <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <FileEdit v-else class="h-3.5 w-3.5" aria-hidden="true" />
               {{ loading ? '保存中…' : '确认修改' }}
             </Button>
           </div>

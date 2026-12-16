@@ -143,9 +143,7 @@ onBeforeUnmount(() => {
   <header class="app-header" data-tauri-drag-region>
     <div class="header-left" data-tauri-drag-region>
       <div class="header-brand" data-tauri-drag-region>
-        <span class="brand-logo" data-tauri-drag-region>
-          <Aperture class="h-3.5 w-3.5" aria-hidden="true" />
-        </span>
+        <Aperture class="brand-icon h-4 w-4" aria-hidden="true" data-tauri-drag-region />
         <span class="brand-name" data-tauri-drag-region>MyPhoto</span>
       </div>
 
@@ -153,12 +151,12 @@ onBeforeUnmount(() => {
 
       <button
         type="button"
-        class="header-icon-btn header-icon-btn--folder"
+        class="header-btn header-btn--icon"
         title="打开目录…"
         aria-label="打开目录"
         @click="emit('open-folder')"
       >
-        <FolderOpen class="h-4 w-4" aria-hidden="true" />
+        <FolderOpen class="h-3.5 w-3.5" aria-hidden="true" />
       </button>
 
       <div class="header-path" data-tauri-drag-region>
@@ -172,23 +170,25 @@ onBeforeUnmount(() => {
 
     <div class="header-right">
       <div class="header-actions">
-        <button
-          v-if="viewMode === 'view'"
-          type="button"
-          class="header-pill header-pill--accent"
-          title="返回网格视图 (Esc)"
-          aria-label="返回网格视图"
-          @click="emit('exit-viewer')"
-        >
-          <LayoutGrid class="h-3.5 w-3.5" aria-hidden="true" />
-          <span>返回网格</span>
-        </button>
+        <template v-if="viewMode === 'view'">
+          <button
+            type="button"
+            class="header-btn header-btn--text"
+            title="返回网格视图 (Esc)"
+            aria-label="返回网格视图"
+            @click="emit('exit-viewer')"
+          >
+            <LayoutGrid class="h-3.5 w-3.5" aria-hidden="true" />
+            <span>返回网格</span>
+          </button>
+          <span class="header-divider header-divider--subtle" aria-hidden="true" />
+        </template>
 
         <button
           ref="sortBtn"
           type="button"
-          class="header-pill"
-          :class="sortOpen && 'header-pill--active'"
+          class="header-btn header-btn--text"
+          :class="sortOpen && 'header-btn--active'"
           :title="sortTitle"
           :aria-label="sortTitle"
           :aria-expanded="sortOpen"
@@ -197,19 +197,19 @@ onBeforeUnmount(() => {
         >
           <ArrowUpDown class="h-3.5 w-3.5" aria-hidden="true" />
           <span class="sort-pill-label">{{ activeFieldLabel }}</span>
-          <ArrowUp v-if="sortOrder === 'asc'" class="h-3 w-3 opacity-75" aria-hidden="true" />
-          <ArrowDown v-else class="h-3 w-3 opacity-75" aria-hidden="true" />
+          <ArrowUp v-if="sortOrder === 'asc'" class="h-3 w-3 opacity-70" aria-hidden="true" />
+          <ArrowDown v-else class="h-3 w-3 opacity-70" aria-hidden="true" />
         </button>
 
         <button
           type="button"
-          class="header-icon-btn"
+          class="header-btn header-btn--icon"
           :title="theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'"
           :aria-label="theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'"
           @click="emit('toggle-theme')"
         >
-          <Sun v-if="theme === 'dark'" class="h-4 w-4" aria-hidden="true" />
-          <Moon v-else class="h-4 w-4" aria-hidden="true" />
+          <Sun v-if="theme === 'dark'" class="h-3.5 w-3.5" aria-hidden="true" />
+          <Moon v-else class="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
 
@@ -223,7 +223,7 @@ onBeforeUnmount(() => {
           aria-label="最小化"
           @click="minimize"
         >
-          <Minus class="h-4 w-4" aria-hidden="true" />
+          <Minus class="h-3.5 w-3.5" aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -232,7 +232,7 @@ onBeforeUnmount(() => {
           aria-label="最大化 / 还原"
           @click="toggleMaximize"
         >
-          <Square class="h-3.5 w-3.5" aria-hidden="true" />
+          <Square class="h-3 w-3" aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -241,7 +241,7 @@ onBeforeUnmount(() => {
           aria-label="关闭"
           @click="closeWindow"
         >
-          <X class="h-4 w-4" aria-hidden="true" />
+          <X class="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
     </div>
@@ -301,7 +301,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-left: 12px;
+  padding-left: 14px;
   background: var(--surface-chrome);
   border-bottom: 1px solid var(--border);
   user-select: none;
@@ -315,43 +315,43 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .header-brand {
   display: flex;
   align-items: center;
   gap: 7px;
+  padding-right: 4px;
   flex-shrink: 0;
 }
 
-.brand-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--surface-elevated);
-  border: 1px solid var(--border-strong);
-  color: var(--foreground);
+.brand-icon {
+  color: var(--selection-accent);
+  flex-shrink: 0;
 }
 
 .brand-name {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   color: var(--foreground);
 }
 
 .header-divider {
   width: 1px;
-  height: 16px;
+  height: 14px;
   background: var(--border-strong);
   flex-shrink: 0;
 }
 
+.header-divider--subtle {
+  background: var(--border);
+  margin: 0 2px;
+}
+
 .header-divider--win {
+  background: var(--border);
   margin-left: 4px;
   margin-right: 2px;
 }
@@ -376,71 +376,49 @@ onBeforeUnmount(() => {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 3px;
   padding: 0 6px;
 }
 
-.header-icon-btn {
+/* 顶栏所有按钮完全统一：静默无框扁平语言，hover 出现统一轻底色 */
+.header-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
   height: 28px;
   flex-shrink: 0;
-  padding: 0;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
-  cursor: pointer;
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
-.header-icon-btn:hover {
-  background: var(--accent);
-  color: var(--foreground);
-}
-
-.header-icon-btn--folder {
-  color: var(--foreground);
-}
-
-.header-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   cursor: pointer;
   -webkit-app-region: no-drag;
   app-region: no-drag;
-  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
-.header-pill:hover,
-.header-pill--active {
-  background: var(--accent);
-  border-color: var(--border-strong);
+.header-btn--icon {
+  width: 28px;
+  padding: 0;
+}
+
+.header-btn--text {
+  gap: 5px;
+  padding: 0 9px;
+}
+
+.header-btn:hover,
+.header-btn--active {
+  background: var(--surface-hover);
   color: var(--foreground);
 }
 
-.header-pill--accent {
-  background: var(--surface-elevated);
-  border-color: var(--border-strong);
-  color: var(--foreground);
-}
-
-.header-pill--accent:hover {
-  background: var(--accent);
+.header-btn:active {
+  background: var(--surface-active);
+  transform: scale(0.96);
 }
 
 .window-controls {
@@ -461,42 +439,44 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .win-btn:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
 }
 
 .win-btn--close:hover {
-  background: #e81123;
+  background: #d03a32;
   color: #ffffff;
 }
 
-/* Sort Popover */
+/* Sort Popover — Frosted Flat Precision */
 .sort-menu {
   position: fixed;
   z-index: var(--z-popover);
   width: 184px;
-  padding: var(--spacing-xs);
-  border: 1px solid var(--border-strong);
+  padding: 4px;
+  border: none;
   border-radius: var(--radius-lg);
   background: var(--popover);
   color: var(--popover-foreground);
-  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-dialog);
 }
 
 .sort-menu-caption {
-  padding: 3px var(--spacing-sm) 4px;
-  color: var(--muted-foreground);
-  font-size: 11px;
+  padding: 4px 8px 3px;
+  color: var(--fg-dim);
+  font-size: 11.5px;
   font-weight: var(--font-weight-medium);
+  letter-spacing: 0.03em;
 }
 
 .sort-menu-divider {
   height: 1px;
-  margin: 4px 0 6px;
+  margin: 4px 2px;
   background: var(--border);
 }
 
@@ -505,15 +485,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 6px var(--spacing-sm);
+  padding: 7px 9px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
   color: inherit;
-  font-size: var(--font-size-sm);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
-  transition: background var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .sort-menu-item > span {
@@ -521,7 +502,7 @@ onBeforeUnmount(() => {
 }
 
 .sort-menu-item:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
 }
 
 .sort-menu-item--active {
@@ -535,12 +516,12 @@ onBeforeUnmount(() => {
 
 .sort-menu-enter-active,
 .sort-menu-leave-active {
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity 140ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
 }
 
 .sort-menu-enter-from,
 .sort-menu-leave-to {
   opacity: 0;
-  transform: translateY(-4px);
+  transform: scale(0.97) translateY(-3px);
 }
 </style>

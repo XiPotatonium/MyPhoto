@@ -72,7 +72,7 @@ function handleStarClick(star: number) {
         aria-label="关闭信息栏"
         @click="emit('close')"
       >
-        <X class="h-4 w-4" aria-hidden="true" />
+        <X class="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
 
@@ -129,33 +129,42 @@ function handleStarClick(star: number) {
         </div>
       </section>
 
-      <!-- 曝光四宫格：焦距 / 光圈 / 快门 / ISO -->
+      <!-- 曝光四宫格：暗房光学铭牌 -->
       <section v-if="hasExposureData && exif" class="inspector-section">
-        <div class="exposure-grid">
-          <div class="exposure-cell">
-            <span class="exposure-key">焦距</span>
-            <span class="exposure-val tabular-nums">
-              {{ exif.focalLength != null ? `${exif.focalLength}mm` : '—' }}
-            </span>
+        <div class="exposure-tray">
+          <div class="exposure-grid">
+            <div class="exposure-cell">
+              <span class="exposure-key">FOCAL · 焦距</span>
+              <span class="exposure-val tabular-nums">
+                <template v-if="exif.focalLength != null">
+                  {{ exif.focalLength }}<span class="exposure-unit">mm</span>
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+            <div class="exposure-cell">
+              <span class="exposure-key">APERTURE · 光圈</span>
+              <span class="exposure-val tabular-nums">
+                <template v-if="exif.aperture != null">
+                  <span class="exposure-unit exposure-unit--prefix">ƒ/</span>{{ exif.aperture }}
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+            <div class="exposure-cell">
+              <span class="exposure-key">SHUTTER · 快门</span>
+              <span class="exposure-val tabular-nums">
+                {{ exif.shutterSpeed ? formatShutterSpeed(exif.shutterSpeed) : '—' }}
+              </span>
+            </div>
+            <div class="exposure-cell">
+              <span class="exposure-key">ISO · 感光度</span>
+              <span class="exposure-val tabular-nums">
+                {{ exif.iso != null ? exif.iso : '—' }}
+              </span>
+            </div>
           </div>
-          <div class="exposure-cell">
-            <span class="exposure-key">光圈</span>
-            <span class="exposure-val tabular-nums">
-              {{ exif.aperture != null ? `f/${exif.aperture}` : '—' }}
-            </span>
-          </div>
-          <div class="exposure-cell">
-            <span class="exposure-key">快门</span>
-            <span class="exposure-val tabular-nums">
-              {{ exif.shutterSpeed ? formatShutterSpeed(exif.shutterSpeed) : '—' }}
-            </span>
-          </div>
-          <div class="exposure-cell">
-            <span class="exposure-key">ISO</span>
-            <span class="exposure-val tabular-nums">
-              {{ exif.iso != null ? exif.iso : '—' }}
-            </span>
-          </div>
+          <div class="optical-ruler" aria-hidden="true" />
         </div>
       </section>
 
@@ -166,14 +175,14 @@ function handleStarClick(star: number) {
             <Clock class="meta-icon" aria-hidden="true" />
             拍摄时间
           </span>
-          <span class="meta-value tabular-nums">{{ formatDateTime(exif.datetime) }}</span>
+          <span class="meta-value meta-value--mono tabular-nums">{{ formatDateTime(exif.datetime) }}</span>
         </div>
         <div v-if="exif.fileCreatedTime" class="meta-row">
           <span class="meta-label">
             <Calendar class="meta-icon" aria-hidden="true" />
             创建时间
           </span>
-          <span class="meta-value tabular-nums">{{ formatDateTime(exif.fileCreatedTime) }}</span>
+          <span class="meta-value meta-value--mono tabular-nums">{{ formatDateTime(exif.fileCreatedTime) }}</span>
         </div>
         <div v-if="exif.cameraMake || exif.cameraModel" class="meta-row">
           <span class="meta-label">
@@ -196,7 +205,7 @@ function handleStarClick(star: number) {
             <MapPin class="meta-icon" aria-hidden="true" />
             拍摄地点
           </span>
-          <span class="meta-value tabular-nums">
+          <span class="meta-value meta-value--mono tabular-nums">
             {{ formatGps(exif.gpsLatitude, exif.gpsLongitude) }}
           </span>
         </div>
@@ -230,7 +239,7 @@ function handleStarClick(star: number) {
 .inspector-header {
   flex: 0 0 40px;
   height: 40px;
-  padding: 0 10px 0 14px;
+  padding: 0 10px 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -239,9 +248,9 @@ function handleStarClick(star: number) {
 }
 
 .inspector-title {
-  font-size: var(--font-size-xs);
+  font-size: 12.5px;
   font-weight: var(--font-weight-semibold);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.03em;
   color: var(--foreground);
 }
 
@@ -253,16 +262,20 @@ function handleStarClick(star: number) {
   height: 26px;
   padding: 0;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .inspector-close:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
+}
+
+.inspector-close:active {
+  transform: scale(0.94);
 }
 
 .inspector-empty {
@@ -274,7 +287,7 @@ function handleStarClick(star: number) {
   gap: 10px;
   padding: 24px;
   color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   user-select: none;
 }
 
@@ -287,7 +300,7 @@ function handleStarClick(star: number) {
 }
 
 .inspector-section {
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -296,11 +309,12 @@ function handleStarClick(star: number) {
 
 .inspector-section--list {
   border-bottom: none;
-  gap: 8px;
+  gap: 9px;
 }
 
 .file-name {
-  font-size: 13px;
+  font-family: var(--font-mono);
+  font-size: 14.5px;
   font-weight: var(--font-weight-semibold);
   color: var(--foreground);
   overflow: hidden;
@@ -320,42 +334,48 @@ function handleStarClick(star: number) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 5px;
 }
 
 .fmt-tag {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 6px;
+  height: 20px;
+  padding: 0 7px;
   border-radius: 4px;
-  background: var(--surface-elevated);
+  border: 1px solid transparent;
+  background: var(--surface-subtle);
   color: var(--muted-foreground);
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: var(--font-weight-semibold);
   letter-spacing: 0.04em;
 }
 
 .fmt-tag--active {
   background: var(--selection-soft);
+  border-color: var(--selection-border-amber);
   color: var(--selection-accent);
 }
 
 .hdr-tag {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 6px;
+  height: 20px;
+  padding: 0 7px;
   border-radius: 4px;
-  border: 1px solid var(--selection-accent);
-  color: var(--selection-accent);
-  font-size: 10px;
+  background: var(--selection-soft);
+  border: 1px solid var(--selection-border-amber);
+  color: var(--color-hdr-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: var(--font-weight-bold);
   letter-spacing: 0.04em;
 }
 
 .dim-text {
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--muted-foreground);
   white-space: nowrap;
 }
@@ -365,10 +385,11 @@ function handleStarClick(star: number) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-top: 2px;
 }
 
 .rating-label {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--muted-foreground);
   user-select: none;
 }
@@ -394,12 +415,12 @@ function handleStarClick(star: number) {
 }
 
 .star-btn:hover {
-  transform: scale(1.12);
+  transform: scale(1.14);
 }
 
 .star-icon {
-  width: 14px;
-  height: 14px;
+  width: 13.5px;
+  height: 13.5px;
 }
 
 .star-icon--filled {
@@ -409,37 +430,70 @@ function handleStarClick(star: number) {
 
 .star-icon--empty {
   fill: none;
-  color: var(--muted-foreground);
-  opacity: 0.45;
+  color: var(--fg-dim);
+  opacity: 0.55;
 }
 
-/* 2x2 Exposure Quad */
+/* Unified Flat Matte Exposure Tray + Optical Lens Tick Ruler */
+.exposure-tray {
+  padding: 12px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
 .exposure-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px;
+  gap: 12px 10px;
 }
 
 .exposure-cell {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--surface-elevated);
 }
 
 .exposure-key {
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   color: var(--muted-foreground);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   user-select: none;
 }
 
 .exposure-val {
-  font-size: 13px;
+  font-family: var(--font-mono);
+  font-size: 16px;
   font-weight: var(--font-weight-semibold);
+  line-height: 1.25;
   color: var(--foreground);
+}
+
+.exposure-unit {
+  font-size: 12px;
+  font-weight: var(--font-weight-normal);
+  color: var(--muted-foreground);
+  margin-left: 2px;
+}
+
+.exposure-unit--prefix {
+  margin-left: 0;
+  margin-right: 1px;
+}
+
+.optical-ruler {
+  margin-top: 12px;
+  height: 5px;
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--border-strong) 0px,
+    var(--border-strong) 1px,
+    transparent 1px,
+    transparent 8px
+  );
+  mask-image: linear-gradient(to right, transparent, black 12%, black 88%, transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, black 12%, black 88%, transparent);
 }
 
 /* Metadata key-value list */
@@ -448,8 +502,8 @@ function handleStarClick(star: number) {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 3px 0;
-  font-size: var(--font-size-xs);
+  padding: 2.5px 0;
+  font-size: 13px;
   line-height: 1.45;
 }
 
@@ -463,9 +517,9 @@ function handleStarClick(star: number) {
 }
 
 .meta-icon {
-  width: 13px;
-  height: 13px;
-  opacity: 0.75;
+  width: 14px;
+  height: 14px;
+  opacity: 0.8;
   flex-shrink: 0;
 }
 
@@ -476,10 +530,16 @@ function handleStarClick(star: number) {
   overflow-wrap: anywhere;
 }
 
+.meta-value--mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: var(--font-weight-normal);
+}
+
 .inspector-no-exif {
-  padding: 20px 14px;
+  padding: 20px 16px;
   text-align: center;
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   color: var(--muted-foreground);
 }
 </style>

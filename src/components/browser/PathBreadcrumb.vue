@@ -413,8 +413,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 0.3.3：路径栏被嵌入 TopToolbar 的中间区域，高度、分隔线、底色
-   都由父级工具栏统一提供；这里保持透明，宽度撑满父级以便折叠计算准确。 */
 .path-bar {
   position: relative;
   display: flex;
@@ -424,7 +422,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   width: 100%;
   height: 100%;
-  padding: 0 var(--spacing-sm);
+  padding: 0 4px 0 0;
   background: transparent;
   overflow: hidden;
   white-space: nowrap;
@@ -434,22 +432,28 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   margin-right: 2px;
   flex-shrink: 0;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
-  color: var(--foreground);
+  color: var(--muted-foreground);
   cursor: pointer;
   -webkit-app-region: no-drag;
   app-region: no-drag;
-  transition: background var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .path-nav-btn:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
+  color: var(--foreground);
+}
+
+.path-nav-btn:active {
+  background: var(--surface-active);
+  transform: scale(0.96);
 }
 
 .path-drag-spacer {
@@ -462,17 +466,18 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  padding: 0 4px;
   flex-shrink: 0;
   color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
 }
 
 .path-sep {
   width: 13px;
   height: 13px;
   flex-shrink: 0;
-  color: var(--muted-foreground);
-  opacity: 0.55;
+  color: var(--fg-dim);
+  opacity: 0.7;
 }
 
 .path-crumb {
@@ -480,35 +485,40 @@ onBeforeUnmount(() => {
   max-width: 240px;
   padding: 4px 6px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   -webkit-app-region: no-drag;
   app-region: no-drag;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .path-crumb:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
+}
+
+.path-crumb:active {
+  background: var(--surface-active);
+  transform: scale(0.97);
 }
 
 .path-crumb--current {
   color: var(--foreground);
-  font-weight: 600;
+  font-weight: 500;
 }
 
-/* 「打开目录」设定的图库根，用一个小圆点标出，跳出后也能一眼找到 */
+/* 「打开目录」设定的图库根，用一枚极克制的暖琥珀微点标出 */
 .path-crumb--root::before {
   content: '';
   display: inline-block;
-  width: 5px;
-  height: 5px;
+  width: 4.5px;
+  height: 4.5px;
   margin-right: 5px;
   border-radius: 50%;
   background: var(--selection-accent);
@@ -517,11 +527,11 @@ onBeforeUnmount(() => {
 
 .path-drive-icon {
   display: inline-block;
-  width: 13px;
-  height: 13px;
+  width: 12.5px;
+  height: 12.5px;
   margin-right: 4px;
   vertical-align: -2px;
-  opacity: 0.75;
+  opacity: 0.72;
   flex-shrink: 0;
 }
 
@@ -531,56 +541,62 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 2px;
   flex: 0 0 auto;
-  height: 24px;
-  padding: 0 5px;
+  height: 26px;
+  padding: 0 6px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   line-height: 1;
   cursor: pointer;
   -webkit-app-region: no-drag;
   app-region: no-drag;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .path-ellipsis:hover,
 .path-ellipsis--open {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
 }
 
 .path-placeholder {
+  padding: 0 4px;
   color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  font-size: 13px;
 }
 
 /* 折叠层级下拉 */
 .path-menu {
   position: fixed;
   z-index: var(--z-popover);
-  width: 260px;
+  width: 268px;
   max-height: 340px;
   overflow-y: auto;
-  padding: var(--spacing-xs);
-  border: 1px solid var(--border-strong);
+  padding: 4px;
+  border: none;
   border-radius: var(--radius-lg);
   background: var(--popover);
   color: var(--popover-foreground);
-  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-dialog);
 }
 
 .path-menu-caption {
-  padding: 2px var(--spacing-sm) 4px;
-  color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  padding: 4px 8px 3px;
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  font-weight: var(--font-weight-medium);
+  letter-spacing: 0.03em;
 }
 
 .path-menu-full {
-  padding: 4px var(--spacing-sm) 6px;
-  font-size: var(--font-size-xs);
+  padding: 3px 8px 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   line-height: 1.5;
+  color: var(--muted-foreground);
   word-break: break-all;
   white-space: normal;
   user-select: text;
@@ -589,7 +605,7 @@ onBeforeUnmount(() => {
 
 .path-menu-divider {
   height: 1px;
-  margin: 4px 0 6px;
+  margin: 4px 2px;
   background: var(--border);
 }
 
@@ -598,15 +614,17 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 6px var(--spacing-sm);
+  padding: 7px 9px;
   border: none;
-  border-radius: calc(var(--radius) - 4px);
+  border-radius: 6px;
   background: transparent;
   color: inherit;
-  font-size: var(--font-size-sm);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
   text-align: left;
   cursor: pointer;
   overflow: hidden;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 .path-menu-item > span {
@@ -616,22 +634,22 @@ onBeforeUnmount(() => {
 }
 
 .path-menu-item:hover {
-  background: var(--accent);
-  color: var(--accent-foreground);
+  background: var(--surface-hover);
+  color: var(--foreground);
 }
 
 .path-menu-item--root {
-  color: var(--primary);
+  color: var(--selection-accent);
 }
 
 .path-menu-enter-active,
 .path-menu-leave-active {
-  transition: opacity 0.15s ease, transform 0.15s ease;
+  transition: opacity 140ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
 }
 
 .path-menu-enter-from,
 .path-menu-leave-to {
   opacity: 0;
-  transform: translateY(-4px);
+  transform: scale(0.97) translateY(-3px);
 }
 </style>

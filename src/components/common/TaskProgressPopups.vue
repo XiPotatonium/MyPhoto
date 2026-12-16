@@ -201,7 +201,7 @@ onUnmounted(() => {
   width: 336px;
   max-width: calc(100vw - 80px);
   pointer-events: none;
-  transition: right 220ms cubic-bezier(0.2, 0, 0, 1);
+  transition: right 200ms var(--ease-out-expo);
 }
 
 .toast-stack--shifted {
@@ -211,15 +211,16 @@ onUnmounted(() => {
 .toast-card {
   pointer-events: auto;
   padding: 10px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border: none;
+  border-radius: 10px;
   background: var(--popover);
   color: var(--popover-foreground);
-  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-dialog);
 }
 
 .toast-card--error {
-  border-color: var(--destructive);
+  box-shadow: var(--shadow-dialog), 0 0 0 1px var(--destructive);
 }
 
 .toast-head {
@@ -236,13 +237,13 @@ onUnmounted(() => {
   height: 20px;
   flex-shrink: 0;
   border-radius: 50%;
-  background: var(--selection-accent);
-  color: #ffffff;
+  background: var(--selection-soft);
+  color: var(--selection-accent);
 }
 
 .toast-card--error .toast-icon {
-  background: var(--destructive);
-  color: var(--destructive-foreground);
+  background: var(--destructive-soft);
+  color: var(--destructive);
 }
 
 .toast-title {
@@ -251,13 +252,14 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--font-size-xs);
+  font-size: 13px;
   font-weight: var(--font-weight-semibold);
 }
 
 .toast-count {
   flex-shrink: 0;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -269,22 +271,26 @@ onUnmounted(() => {
   height: 22px;
   padding: 0;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 5px;
   background: transparent;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .toast-close:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
+}
+
+.toast-close:active {
+  transform: scale(0.94);
 }
 
 .toast-file,
 .toast-detail {
   margin-top: 4px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
@@ -297,10 +303,10 @@ onUnmounted(() => {
 .toast-errors {
   margin-top: 6px;
   padding: 6px 8px;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   background: var(--destructive-soft);
   color: var(--destructive);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.45;
   list-style: none;
   max-height: 120px;
@@ -310,17 +316,17 @@ onUnmounted(() => {
 
 .toast-bar {
   margin-top: 8px;
-  height: 3px;
+  height: 2.5px;
   overflow: hidden;
   border-radius: 999px;
-  background: var(--muted);
+  background: var(--surface-active);
 }
 
 .toast-bar-fill {
   height: 100%;
   border-radius: 999px;
   background: var(--selection-accent);
-  transition: width 220ms cubic-bezier(0.2, 0, 0, 1);
+  transition: width 220ms var(--ease-out-expo);
 }
 
 .toast-bar-fill--failed {
@@ -329,12 +335,12 @@ onUnmounted(() => {
 
 .toast-enter-active,
 .toast-leave-active {
-  transition: opacity 160ms ease, transform 160ms ease;
+  transition: opacity 160ms var(--ease-out-expo), transform 160ms var(--ease-out-expo);
 }
 
 .toast-enter-from,
 .toast-leave-to {
   opacity: 0;
-  transform: translateY(6px);
+  transform: translateY(6px) scale(0.98);
 }
 </style>

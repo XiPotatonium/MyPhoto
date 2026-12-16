@@ -8,7 +8,7 @@
   --color-bg-primary: var(--background);
   --color-bg-secondary: var(--secondary);
   --color-bg-tertiary: var(--muted);
-  --color-bg-hover: var(--accent);
+  --color-bg-hover: var(--surface-hover);
 
   --color-text-primary: var(--foreground);
   --color-text-secondary: var(--muted-foreground);
@@ -18,12 +18,14 @@
   --color-danger: var(--destructive);
 
   /* Feature-specific Colors (Theme-safe high contrast on photos) */
-  --color-star: #f59e0b;
-  --color-star-empty: rgb(255 255 255 / 0.35);
-  --color-pill-dark: rgb(0 0 0 / 0.68);
-  --color-pill-dark-border: rgb(255 255 255 / 0.14);
-  --color-hdr-bg: rgb(59 130 246 / 0.88);
-  --color-hdr-text: #ffffff;
+  --color-star: #c77c1b;
+  --color-star-empty: rgb(255 248 236 / 0.34);
+  --color-pill-dark: rgb(14 13 12 / 0.72);
+  --color-pill-dark-border: rgb(255 244 228 / 0.14);
+  --color-hdr-fg: #9c5910;
+  --color-hdr-on-photo-fg: #f0be74;
+  --color-hdr-on-photo-bg: rgb(14 13 12 / 0.76);
+  --color-hdr-on-photo-border: rgb(224 154 62 / 0.46);
 
   /* Spacing Scale */
   --spacing-px: 1px;
@@ -49,15 +51,17 @@
 
   /* Layout Dimensions */
   --header-height: 44px;
-  --statusbar-height: 26px;
+  --statusbar-height: 28px;
   --right-rail-width: 40px;
-  --right-panel-width: 280px;
-  --strip-height: 136px;
+  --right-panel-width: 288px;
+  --strip-height: 118px;
 
   /* Thumbnail Sizing */
-  --thumbnail-size: 92px;
+  --thumbnail-strip-width: 88px;
+  --thumbnail-strip-height: 64px;
   /* grid 模式下由 ImageBrowser 按窗口宽度动态覆盖（弹性网格） */
-  --thumbnail-size-large: 260px;
+  --thumbnail-size-large: 256px;
+  --thumbnail-stage-height: 192px;
 
   /* Typography */
   --font-size-xs: 0.75rem;
@@ -69,25 +73,27 @@
   --line-height-tight: 1.25;
   --line-height-normal: 1.5;
 
-  --letter-spacing-tight: -0.02em;
+  --letter-spacing-tight: -0.015em;
   --letter-spacing-normal: 0em;
-  --letter-spacing-wider: 0.04em;
+  --letter-spacing-wider: 0.05em;
 
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
   --font-weight-bold: 700;
 
-  /* Elevation Shadows */
-  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.06);
-  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.12), 0 1px 2px -1px rgb(0 0 0 / 0.08);
-  --shadow-md: 0 4px 10px -2px rgb(0 0 0 / 0.18), 0 2px 4px -2px rgb(0 0 0 / 0.12);
-  --shadow-lg: 0 10px 24px -6px rgb(0 0 0 / 0.28), 0 4px 8px -4px rgb(0 0 0 / 0.16);
+  /* Elevation Shadows (Flat Precision — crisp, subtle, no fake 3D bevels) */
+  --shadow-xs: 0 1px 2px 0 rgb(35 28 18 / 0.06);
+  --shadow-sm: 0 2px 6px -1px rgb(35 28 18 / 0.10);
+  --shadow-md: 0 8px 20px -6px rgb(35 28 18 / 0.16);
+  --shadow-lg: 0 18px 44px -12px rgb(35 28 18 / 0.22);
+  --shadow-dialog: 0 22px 52px -14px rgb(35 28 18 / 0.24), 0 0 0 1px rgb(36 30 22 / 0.10);
 
-  /* Transitions */
-  --transition-fast: 140ms cubic-bezier(0.2, 0, 0, 1);
-  --transition-normal: 200ms cubic-bezier(0.2, 0, 0, 1);
-  --transition-slow: 280ms cubic-bezier(0.2, 0, 0, 1);
+  /* Transitions (Apple-grade damped spring feel) */
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-fast: 140ms var(--ease-out-expo);
+  --transition-normal: 220ms var(--ease-out-expo);
+  --transition-slow: 280ms var(--ease-out-expo);
 
   /* Z-Index Scale */
   --z-base: 0;
@@ -102,7 +108,10 @@
 }
 
 .dark {
-  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.35);
-  --shadow-md: 0 6px 16px -4px rgb(0 0 0 / 0.50);
-  --shadow-lg: 0 14px 32px -8px rgb(0 0 0 / 0.65);
+  --color-star: #e5a343;
+  --color-hdr-fg: #f0be74;
+  --shadow-sm: 0 2px 6px -1px rgb(0 0 0 / 0.38);
+  --shadow-md: 0 10px 24px -6px rgb(0 0 0 / 0.56);
+  --shadow-lg: 0 22px 56px -14px rgb(0 0 0 / 0.78);
+  --shadow-dialog: 0 24px 60px -14px rgb(0 0 0 / 0.80), 0 0 0 1px rgb(255 244 228 / 0.11);
 }

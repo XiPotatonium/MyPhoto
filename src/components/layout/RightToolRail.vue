@@ -27,7 +27,6 @@ const tools: ToolDef[] = [
 <template>
   <nav class="right-tool-rail" aria-label="右侧工具栏">
     <div v-for="tool in tools" :key="tool.id" class="rail-slot">
-      <span v-if="activePanel === tool.id" class="rail-indicator" aria-hidden="true" />
       <button
         type="button"
         class="rail-btn"
@@ -38,6 +37,7 @@ const tools: ToolDef[] = [
         @click="emit('toggle', tool.id)"
       >
         <component :is="tool.icon" class="h-4 w-4" aria-hidden="true" />
+        <span v-if="activePanel === tool.id" class="rail-dot" aria-hidden="true" />
       </button>
     </div>
   </nav>
@@ -51,7 +51,7 @@ const tools: ToolDef[] = [
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 8px 0;
+  padding: 10px 0;
   gap: 6px;
   background: var(--surface-chrome);
   border-left: 1px solid var(--border);
@@ -60,50 +60,53 @@ const tools: ToolDef[] = [
 }
 
 .rail-slot {
-  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.rail-indicator {
-  position: absolute;
-  right: 0;
-  top: 4px;
-  bottom: 4px;
-  width: 2.5px;
-  border-radius: 2px 0 0 2px;
-  background: var(--selection-accent);
-}
-
 .rail-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
 }
 
 .rail-btn:hover {
-  background: var(--accent);
+  background: var(--surface-hover);
   color: var(--foreground);
 }
 
+.rail-btn:active {
+  transform: scale(0.94);
+}
+
 .rail-btn--active {
-  background: var(--selection-soft);
-  color: var(--selection-accent);
+  background: var(--surface-active);
+  color: var(--foreground);
 }
 
 .rail-btn--active:hover {
-  background: var(--selection-soft);
-  color: var(--selection-accent);
+  background: var(--surface-active);
+  color: var(--foreground);
+}
+
+.rail-dot {
+  position: absolute;
+  bottom: 3px;
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: var(--selection-accent);
 }
 </style>
