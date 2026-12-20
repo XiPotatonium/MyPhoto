@@ -35,6 +35,12 @@ pub fn run() {
             commands::hdr_cmd::plan_hdr_conversion,
             commands::hdr_cmd::convert_hdr_batch,
             commands::trash_cmd::move_to_trash,
+            commands::edit_cmd::get_edit_params,
+            commands::edit_cmd::save_edit_params,
+            commands::edit_cmd::reset_edit_params,
+            commands::edit_cmd::prewarm_edit_source,
+            commands::edit_cmd::export_edited_image,
+            commands::edit_cmd::export_edited_batch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

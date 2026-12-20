@@ -119,6 +119,512 @@ pub fn output_path_for(input: &Path) -> Option<PathBuf> {
     Some(input.with_file_name(format!("{stem}.jpg")))
 }
 
+/// Display P3 标准 ICC Profile（通过 moxcms 动态生成，带 sRGB 传输曲线与 D65 白点）。
+pub fn display_p3_icc_profile() -> &'static [u8] {
+    static P3_ICC: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        moxcms::ColorProfile::new_display_p3()
+            .encode()
+            .unwrap_or_else(|_| SRGB_ICC_PROFILE.to_vec())
+    });
+    P3_ICC.as_slice()
+}
+
+/// 标准 sRGB ICC Profile 字节。
+#[allow(dead_code)]
+pub fn srgb_icc_profile() -> &'static [u8] {
+    SRGB_ICC_PROFILE
+}
+
+/// 拆包后的 Ultra HDR JPEG 数据（基础图 + 对齐后的增益图 + ISO 21496-1 `hdrgm` 元数据）。
+pub struct UltraHdrUnpacked {
+    pub width: u32,
+    pub height: u32,
+    /// 已应用 EXIF 方向旋转的 SDR 基础图（8-bit RGB）
+    pub base_rgb8: Vec<u8>,
+    /// 与基础图同尺寸、同方向的增益图（8-bit RGB，灰度图也会展开为 3 通道）
+    pub gain_rgb8: Vec<u8>,
+    pub gain_min: [f32; 3],
+    pub gain_max: [f32; 3],
+    pub gamma: [f32; 3],
+    pub offset_sdr: [f32; 3],
+    pub offset_hdr: [f32; 3],
+    pub max_capacity_stops: f32,
+    pub base_is_hdr: bool,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+/// 从任意 JPEG 字节流中提取内嵌 ICC Profile（支持多段 APP2 分块拼接）。
+pub fn extract_jpeg_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != MARKER_SOI {
+        return None;
+    }
+    let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut total_chunks = 0u8;
+    let mut pos = 2usize;
+
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == MARKER_APP2 && payload.len() > 14 && &payload[0..12] == b"ICC_PROFILE\0" {
+            let seq = payload[12];
+            let count = payload[13];
+            if seq >= 1 && count >= 1 {
+                total_chunks = count;
+                chunks.push((seq, payload[14..].to_vec()));
+            }
+        }
+        pos += seg_len;
+    }
+
+    if chunks.is_empty() {
+        return None;
+    }
+    chunks.sort_by_key(|(seq, _)| *seq);
+    if total_chunks > 1 && chunks.len() < total_chunks as usize {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (_, part) in chunks {
+        out.extend_from_slice(&part);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// 尝试将 Ultra HDR / ISO 21496-1 Gain Map JPEG 拆包为“基础图 + 增益图 + hdrgm 参数”。
+/// 若不是 Ultra HDR 文件或无有效增益图则返回 `None`。
+pub fn unpack_ultra_hdr_jpeg(bytes: &[u8]) -> Option<UltraHdrUnpacked> {
+    if bytes.len() < 32 || bytes[0] != 0xFF || bytes[1] != MARKER_SOI {
+        return None;
+    }
+
+    let icc_profile = extract_jpeg_icc_profile(bytes);
+    let mut primary_xmp: Option<String> = None;
+    let mut secondary_range: Option<(usize, usize)> = None;
+
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        let seg_start = pos;
+        let marker = bytes[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 4..pos + 2 + seg_len];
+
+        if marker == MARKER_APP1 && payload.starts_with(XMP_NAMESPACE) {
+            if let Ok(xml) = std::str::from_utf8(&payload[XMP_NAMESPACE.len()..]) {
+                if xml.contains("hdrgm") || xml.contains("GainMap") {
+                    primary_xmp = Some(xml.to_string());
+                }
+            }
+        } else if marker == MARKER_APP2 && payload.len() >= 12 && &payload[0..4] == b"MPF\0" {
+            let tiff_base = seg_start + 8;
+            if let Some((start, size)) = parse_mpf_secondary_image(bytes, tiff_base, &payload[4..]) {
+                secondary_range = Some((start, size));
+            }
+        }
+        pos += 2 + seg_len;
+    }
+
+    // 回退：若无 MPF 但主图 XMP 指定了 Item:Length，从文件末尾回推
+    if secondary_range.is_none() {
+        if let Some(ref xml) = primary_xmp {
+            if let Some(len) = extract_xmp_item_gainmap_length(xml) {
+                if len > 4 && len < bytes.len() {
+                    let start = bytes.len() - len;
+                    if bytes[start..start + 2] == [0xFF, MARKER_SOI] {
+                        secondary_range = Some((start, len));
+                    }
+                }
+            }
+        }
+    }
+
+    let (sec_start, sec_size) = secondary_range?;
+    let sec_end = sec_start.checked_add(sec_size)?.min(bytes.len());
+    if sec_end <= sec_start + 4 || bytes[sec_start..sec_start + 2] != [0xFF, MARKER_SOI] {
+        return None;
+    }
+    let secondary_bytes = &bytes[sec_start..sec_end];
+
+    // 从第二张图提取 hdrgm 元数据（部分编码器也会写在主图 XMP 中）
+    let secondary_xmp = extract_jpeg_xmp(secondary_bytes).or(primary_xmp)?;
+    let meta = parse_hdrgm_metadata(&secondary_xmp)?;
+
+    // 解码基础图并应用 EXIF 方向
+    let primary_bytes = &bytes[..sec_start];
+    let reader = ImageReader::new(std::io::Cursor::new(primary_bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut dec = reader.into_decoder().ok()?;
+    let orientation = dec
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut base_img = DynamicImage::from_decoder(dec).ok()?;
+    base_img.apply_orientation(orientation);
+    let base_rgb = base_img.into_rgb8();
+    let (width, height) = base_rgb.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    // 解码增益图，按主图方向旋转并对齐到主图尺寸
+    let mut gain_img = image::load_from_memory(secondary_bytes).ok()?;
+    gain_img.apply_orientation(orientation);
+    let gain_rgb = gain_img.into_rgb8();
+    let gain_aligned = if gain_rgb.dimensions() == (width, height) {
+        gain_rgb.into_raw()
+    } else {
+        resize_rgb8_bilinear(&gain_rgb, width, height)?
+    };
+
+    let max_capacity_stops = meta
+        .hdr_capacity_max
+        .unwrap_or_else(|| meta.gain_max[0].max(meta.gain_max[1]).max(meta.gain_max[2]))
+        .max(0.0);
+
+    Some(UltraHdrUnpacked {
+        width,
+        height,
+        base_rgb8: base_rgb.into_raw(),
+        gain_rgb8: gain_aligned,
+        gain_min: meta.gain_min,
+        gain_max: meta.gain_max,
+        gamma: meta.gamma,
+        offset_sdr: meta.offset_sdr,
+        offset_hdr: meta.offset_hdr,
+        max_capacity_stops,
+        base_is_hdr: meta.base_is_hdr,
+        icc_profile,
+    })
+}
+
+fn resize_rgb8_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+    let (sw, sh) = src.dimensions();
+    let src_view = FirImageRef::new(sw, sh, src.as_raw(), PixelType::U8x3).ok()?;
+    let mut dst_view = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    resizer.resize(&src_view, &mut dst_view, &opts).ok()?;
+    Some(dst_view.into_vec())
+}
+
+fn parse_mpf_secondary_image(
+    full_bytes: &[u8],
+    tiff_base: usize,
+    tiff_data: &[u8],
+) -> Option<(usize, usize)> {
+    if tiff_data.len() < 8 {
+        return None;
+    }
+    let big_endian = match &tiff_data[0..2] {
+        b"II" => false,
+        b"MM" => true,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff_data.get(off..off + 2)?.try_into().ok()?;
+        Some(if big_endian { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff_data.get(off..off + 4)?.try_into().ok()?;
+        Some(if big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd_off = read_u32(4)? as usize;
+    let tag_count = read_u16(ifd_off)? as usize;
+
+    let mut num_images = 0u32;
+    let mut entries_off = 0usize;
+    for i in 0..tag_count {
+        let e = ifd_off + 2 + i * 12;
+        let tag = read_u16(e)?;
+        if tag == 0xB001 {
+            num_images = read_u32(e + 8)?;
+        } else if tag == 0xB002 {
+            entries_off = read_u32(e + 8)? as usize;
+        }
+    }
+
+    if num_images < 2 || entries_off == 0 {
+        return None;
+    }
+    // 遍历第 2..num_images 个 MP Entry，找第一个指向有效 JPEG SOI 的附加图
+    for idx in 1..num_images.min(8) as usize {
+        let entry = entries_off + idx * 16;
+        let size = read_u32(entry + 4)? as usize;
+        let offset = read_u32(entry + 8)? as usize;
+        if size < 4 || offset == 0 {
+            continue;
+        }
+        let start = tiff_base.checked_add(offset)?;
+        if start + 2 <= full_bytes.len() && full_bytes[start..start + 2] == [0xFF, MARKER_SOI] {
+            return Some((start, size));
+        }
+    }
+    None
+}
+
+fn extract_jpeg_xmp(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != MARKER_SOI {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() && bytes[pos] == 0xFF {
+        let marker = bytes[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 4..pos + 2 + seg_len];
+        if marker == MARKER_APP1 && payload.starts_with(XMP_NAMESPACE) {
+            if let Ok(xml) = std::str::from_utf8(&payload[XMP_NAMESPACE.len()..]) {
+                if xml.contains("hdrgm") {
+                    return Some(xml.to_string());
+                }
+            }
+        }
+        pos += 2 + seg_len;
+    }
+    None
+}
+
+fn extract_xmp_item_gainmap_length(xml: &str) -> Option<usize> {
+    let idx = xml.find("GainMap")?;
+    let tail = &xml[idx..xml.len().min(idx + 512)];
+    let len_key = "Item:Length=\"";
+    let start = tail.find(len_key)? + len_key.len();
+    let end = tail[start..].find('"')?;
+    tail[start..start + end].trim().parse::<usize>().ok()
+}
+
+struct HdrgmMeta {
+    gain_min: [f32; 3],
+    gain_max: [f32; 3],
+    gamma: [f32; 3],
+    offset_sdr: [f32; 3],
+    offset_hdr: [f32; 3],
+    hdr_capacity_max: Option<f32>,
+    base_is_hdr: bool,
+}
+
+fn parse_hdrgm_metadata(xml: &str) -> Option<HdrgmMeta> {
+    if !xml.contains("hdrgm:") {
+        return None;
+    }
+    let gain_max = parse_xmp_vec3(xml, "hdrgm:GainMapMax")?;
+    let gain_min = parse_xmp_vec3(xml, "hdrgm:GainMapMin").unwrap_or([0.0; 3]);
+    let gamma = parse_xmp_vec3(xml, "hdrgm:Gamma").unwrap_or([1.0; 3]);
+    let offset_sdr = parse_xmp_vec3(xml, "hdrgm:OffsetSDR").unwrap_or([OFFSET_SDR as f32; 3]);
+    let offset_hdr = parse_xmp_vec3(xml, "hdrgm:OffsetHDR").unwrap_or([OFFSET_HDR as f32; 3]);
+    let hdr_capacity_max = parse_xmp_scalar(xml, "hdrgm:HDRCapacityMax");
+    let base_is_hdr = parse_xmp_attr_str(xml, "hdrgm:BaseRenditionIsHDR")
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    Some(HdrgmMeta {
+        gain_min,
+        gain_max,
+        gamma: [
+            gamma[0].max(1e-4),
+            gamma[1].max(1e-4),
+            gamma[2].max(1e-4),
+        ],
+        offset_sdr,
+        offset_hdr,
+        hdr_capacity_max,
+        base_is_hdr,
+    })
+}
+
+fn parse_xmp_attr_str<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("{key}=\"");
+    let start = xml.find(&pattern)? + pattern.len();
+    let end = xml[start..].find('"')?;
+    Some(xml[start..start + end].trim())
+}
+
+fn parse_xmp_scalar(xml: &str, key: &str) -> Option<f32> {
+    if let Some(s) = parse_xmp_attr_str(xml, key) {
+        if let Ok(v) = s.parse::<f32>() {
+            return Some(v);
+        }
+    }
+    let open = format!("<{key}>");
+    let close = format!("</{key}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    xml[start..start + end].trim().parse::<f32>().ok()
+}
+
+fn parse_xmp_vec3(xml: &str, key: &str) -> Option<[f32; 3]> {
+    if let Some(v) = parse_xmp_scalar(xml, key) {
+        return Some([v, v, v]);
+    }
+    // 支持 <hdrgm:GainMapMax><rdf:Seq><rdf:li>..</rdf:li>...</rdf:Seq></hdrgm:GainMapMax>
+    let open = format!("<{key}>");
+    let close = format!("</{key}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    let inner = &xml[start..start + end];
+    let mut vals = Vec::new();
+    let mut cursor = inner;
+    while let Some(li_start) = cursor.find("<rdf:li>") {
+        let rest = &cursor[li_start + 8..];
+        if let Some(li_end) = rest.find("</rdf:li>") {
+            if let Ok(v) = rest[..li_end].trim().parse::<f32>() {
+                vals.push(v);
+            }
+            cursor = &rest[li_end + 9..];
+        } else {
+            break;
+        }
+    }
+    match vals.len() {
+        1 => Some([vals[0], vals[0], vals[0]]),
+        3.. => Some([vals[0], vals[1], vals[2]]),
+        _ => None,
+    }
+}
+
+/// 从编辑管线输出的 SDR 8-bit 图像（Display P3 感知域）与 HDR 线性图像（Linear Display P3）
+/// 生成合规 Ultra HDR JPEG（带 Display P3 ICC、精确 Gain Map、MPF/XMP 与源图 EXIF）。
+pub fn write_edited_ultra_hdr_jpeg(
+    sdr_rgb8: &[u8],
+    hdr_linear_rgb: &[f32],
+    width: u32,
+    height: u32,
+    quality: u8,
+    source_path_for_exif: &Path,
+    output_path: &Path,
+) -> Result<(), AppError> {
+    let px_count = (width as usize) * (height as usize);
+    if sdr_rgb8.len() != px_count * 3 || hdr_linear_rgb.len() != px_count * 3 {
+        return Err(AppError::General("Ultra HDR 导出缓冲区尺寸不匹配".to_string()));
+    }
+
+    let quality = quality.clamp(1, 100);
+    let lut = &*SRGB_TO_LINEAR_LUT;
+
+    // 逐像素计算每像素相对 SDR 的线性亮度增益（stops）
+    // Display P3 线性亮度权重：Y = 0.228975 * R + 0.691739 * G + 0.079287 * B
+    let mut stops_buf = vec![0.0f32; px_count];
+    stops_buf
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, out)| {
+            let s0 = lut[sdr_rgb8[i * 3] as usize] as f32;
+            let s1 = lut[sdr_rgb8[i * 3 + 1] as usize] as f32;
+            let s2 = lut[sdr_rgb8[i * 3 + 2] as usize] as f32;
+            let h0 = hdr_linear_rgb[i * 3].max(0.0);
+            let h1 = hdr_linear_rgb[i * 3 + 1].max(0.0);
+            let h2 = hdr_linear_rgb[i * 3 + 2].max(0.0);
+
+            let y_sdr = 0.228_975 * s0 + 0.691_739 * s1 + 0.079_287 * s2;
+            let y_hdr = 0.228_975 * h0 + 0.691_739 * h1 + 0.079_287 * h2;
+            let ratio = ((y_hdr + OFFSET_HDR as f32) / (y_sdr + OFFSET_SDR as f32)).max(1.0);
+            *out = ratio.log2().clamp(0.0, 4.0);
+        });
+
+    let max_stops = stops_buf
+        .par_iter()
+        .copied()
+        .reduce(|| 0.0f32, f32::max) as f64;
+    let max_stops = max_stops.max(1e-4);
+    let scale = (255.0 / max_stops) as f32;
+
+    let mut gain_rgb8 = vec![0u8; px_count * 3];
+    gain_rgb8
+        .par_chunks_exact_mut(3)
+        .zip(stops_buf.par_iter())
+        .for_each(|(dst, &stops)| {
+            let v = (stops * scale).clamp(0.0, 255.0).round() as u8;
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+        });
+
+    let (sdr_res, gain_res) = rayon::join(
+        || encode_jpeg(sdr_rgb8, width, height, quality),
+        || encode_jpeg(&gain_rgb8, width, height, quality),
+    );
+    let sdr_jpeg = sdr_res?;
+    let gain_jpeg = gain_res?;
+    let exif_payload = build_output_exif(source_path_for_exif, output_path);
+    let bytes = assemble_ultra_hdr_jpeg_with_icc(
+        &sdr_jpeg,
+        &gain_jpeg,
+        max_stops,
+        exif_payload.as_deref(),
+        display_p3_icc_profile(),
+    )?;
+    atomic_write(output_path, &bytes)
+}
+
+/// 写出带 Display P3 ICC 与原图 EXIF 的标准 JPEG。
+pub fn write_edited_standard_jpeg(
+    sdr_rgb8: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    source_path_for_exif: &Path,
+    output_path: &Path,
+) -> Result<(), AppError> {
+    let quality = quality.clamp(1, 100);
+    let jpeg = encode_jpeg(sdr_rgb8, width, height, quality)?;
+    if jpeg.len() < 2 || jpeg[0..2] != [0xFF, MARKER_SOI] {
+        return Err(AppError::General("JPEG 编码结果缺少 SOI".to_string()));
+    }
+    let exif_payload = build_output_exif(source_path_for_exif, output_path);
+    let icc_payload = build_icc_app2_payload_for(display_p3_icc_profile());
+
+    let mut output = Vec::with_capacity(jpeg.len() + icc_payload.len() + 2048);
+    output.extend_from_slice(&[0xFF, MARKER_SOI]);
+    if let Some(payload) = exif_payload {
+        push_segment(&mut output, MARKER_APP1, &payload);
+    }
+    push_segment(&mut output, MARKER_APP2, &icc_payload);
+    output.extend_from_slice(&jpeg[2..]);
+    atomic_write(output_path, &output)
+}
+
 /// 把单个 TIF/BMP 转换为 Ultra HDR JPEG，输出到原图同目录（同名 .jpg 会被覆盖）。
 pub fn convert_file_to_hdr(
     input: &Path,
@@ -334,6 +840,16 @@ fn assemble_ultra_hdr_jpeg(
     max_stops: f64,
     exif_payload: Option<&[u8]>,
 ) -> Result<Vec<u8>, AppError> {
+    assemble_ultra_hdr_jpeg_with_icc(sdr_jpeg, gain_jpeg, max_stops, exif_payload, SRGB_ICC_PROFILE)
+}
+
+fn assemble_ultra_hdr_jpeg_with_icc(
+    sdr_jpeg: &[u8],
+    gain_jpeg: &[u8],
+    max_stops: f64,
+    exif_payload: Option<&[u8]>,
+    icc_profile: &[u8],
+) -> Result<Vec<u8>, AppError> {
     if sdr_jpeg.len() < 2 || gain_jpeg.len() < 2 {
         return Err(AppError::General("JPEG 编码结果为空".to_string()));
     }
@@ -343,7 +859,7 @@ fn assemble_ultra_hdr_jpeg(
 
     let xmp_secondary = generate_xmp_secondary(max_stops);
     let xmp_secondary_payload = xmp_payload(&xmp_secondary);
-    let icc_payload = build_icc_app2_payload();
+    let icc_payload = build_icc_app2_payload_for(icc_profile);
     let icc_segment_len = 4 + icc_payload.len();
     // 第二张图总长度 = SOI + XMP APP1 + ICC APP2 + 增益图（去掉 SOI）。
     let secondary_image_size =
@@ -391,13 +907,13 @@ fn assemble_ultra_hdr_jpeg(
     Ok(output)
 }
 
-/// 把 sRGB ICC profile 包装成单个 JPEG APP2 段负载（未分块，profile 小于一个 chunk）。
-fn build_icc_app2_payload() -> Vec<u8> {
-    let mut payload = Vec::with_capacity(14 + SRGB_ICC_PROFILE.len());
+/// 把 ICC profile 包装成单个 JPEG APP2 段负载（profile 小于单段 64KB 上限）。
+fn build_icc_app2_payload_for(icc: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(14 + icc.len());
     payload.extend_from_slice(b"ICC_PROFILE\0");
     payload.push(1); // chunk sequence number
     payload.push(1); // chunk count
-    payload.extend_from_slice(SRGB_ICC_PROFILE);
+    payload.extend_from_slice(icc);
     payload
 }
 
@@ -1121,5 +1637,25 @@ mod tests {
         // EXIF 字段本身要生效。
         let info = exif_service::read_exif(&path).unwrap();
         assert_eq!(info.camera_model.as_deref(), Some("GainMap Check"));
+    }
+
+    #[test]
+    fn test_unpack_ultra_hdr_roundtrip() {
+        let dir = unique_test_dir("hdr_unpack");
+        let input = dir.join("source.tif");
+        synthetic_image()
+            .save_with_format(&input, ImageFormat::Tiff)
+            .unwrap();
+
+        let outcome = convert_file_to_hdr(&input, None).expect("convert should succeed");
+        let bytes = std::fs::read(&outcome.output_path).unwrap();
+        let unpacked = unpack_ultra_hdr_jpeg(&bytes).expect("should unpack Ultra HDR JPEG");
+
+        assert_eq!(unpacked.width, 48);
+        assert_eq!(unpacked.height, 32);
+        assert_eq!(unpacked.base_rgb8.len(), 48 * 32 * 3);
+        assert_eq!(unpacked.gain_rgb8.len(), 48 * 32 * 3);
+        assert!(unpacked.max_capacity_stops > 0.8 && unpacked.max_capacity_stops < 1.2);
+        assert!(unpacked.icc_profile.is_some());
     }
 }

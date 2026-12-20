@@ -1,6 +1,6 @@
-/// 后台批量任务（HDR 转换 / EXIF 写入）的前端状态与事件类型。
+/// 后台批量任务（HDR 转换 / EXIF 写入 / 图像导出）的前端状态与事件类型。
 
-export type TaskKind = 'hdr' | 'exif'
+export type TaskKind = 'hdr' | 'exif' | 'export'
 
 export interface TaskProgress {
   id: string

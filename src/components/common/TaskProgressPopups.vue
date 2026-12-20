@@ -99,7 +99,10 @@ onUnmounted(() => {
 <template>
   <div
     class="toast-stack"
-    :class="appState.state.activeRightPanel && 'toast-stack--shifted'"
+    :class="{
+      'toast-stack--shifted': appState.state.activeRightPanel === 'info',
+      'toast-stack--shifted-edit': appState.state.activeRightPanel === 'edit',
+    }"
     aria-live="polite"
   >
     <!-- 轻量通知（替代原生 alert） -->
@@ -206,6 +209,10 @@ onUnmounted(() => {
 
 .toast-stack--shifted {
   right: calc(var(--right-rail-width) + var(--right-panel-width) + 12px);
+}
+
+.toast-stack--shifted-edit {
+  right: calc(var(--right-rail-width) + var(--edit-panel-width) + 12px);
 }
 
 .toast-card {

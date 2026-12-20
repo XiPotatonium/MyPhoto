@@ -69,6 +69,9 @@ fn load_image_with_orientation(file_path: &Path) -> Result<(DynamicImage, Orient
             }
             decode_with_orientation_from_bytes(&preview.data)
         }
+        "fff" | "3f" => {
+            crate::services::raw_decoders::fff_decoder::decode_fff_preview_for_browse(file_path)
+        }
         _ => Err(AppError::General(format!("Unsupported format: {}", ext))),
     }
 }

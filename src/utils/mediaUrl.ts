@@ -34,3 +34,19 @@ export function buildPhotoUrl(
   }
   return base
 }
+
+/// `0` 表示自动原生全分辨率（常规照片零降采样，仅超大图首屏 4096px Lanczos3 并按需升级）
+export const DEFAULT_EDIT_SOURCE_MAX_DIM = 0
+
+/**
+ * 构建 `editsrc://` 自定义二进制协议 URL：
+ * 返回 32 字节 `MPES v2` 头 + 无损紧凑像素，直灌 WebGPU Ingest + Mipmap 管线。
+ */
+export function buildEditSourceUrl(
+  filePath: string | null | undefined,
+  maxDim: number = DEFAULT_EDIT_SOURCE_MAX_DIM,
+): string | null {
+  if (!filePath) return null
+  const base = convertFileSrc(filePath, 'editsrc')
+  return `${base}?max=${Math.round(maxDim)}`
+}

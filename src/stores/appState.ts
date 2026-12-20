@@ -13,8 +13,8 @@ interface ConfirmDialogState {
 
 export type ViewMode = 'browse' | 'view'
 
-/// 右侧功能轨对应的面板 ID。当前仅包含「照片信息」，后续可直接扩展 'edit' 等工具面板。
-export type RightPanelId = 'info'
+/// 右侧功能轨对应的面板 ID：照片信息（I）与胶片调色（E）。
+export type RightPanelId = 'info' | 'edit'
 
 interface DirectoryStats {
   folderCount: number
@@ -48,9 +48,11 @@ const EXT_PRIORITY: Record<string, number> = {
   png: 2,
   tif: 3,
   tiff: 4,
-  dng: 5,
-  raf: 6,
-  bmp: 7,
+  fff: 5,
+  '3f': 5,
+  dng: 6,
+  raf: 7,
+  bmp: 8,
 }
 
 /// 按主展示优先级返回图片组内的全部文件路径（JPG/PNG 在前，RAW/TIF/BMP 在后）
@@ -73,6 +75,7 @@ export function formatExtLabel(path: string): string {
   const ext = path.split('.').pop()?.toUpperCase() ?? ''
   if (ext === 'JPEG') return 'JPG'
   if (ext === 'TIFF') return 'TIF'
+  if (ext === 'FFF') return '3F'
   return ext || 'FILE'
 }
 

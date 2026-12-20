@@ -1,3 +1,4 @@
+pub mod edit_cmd;
 pub mod exif_cmd;
 pub mod filesystem;
 pub mod hdr_cmd;

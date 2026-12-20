@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Component } from 'vue'
-import { Info } from 'lucide-vue-next'
+import { Info, SlidersHorizontal } from 'lucide-vue-next'
 import type { RightPanelId } from '../../stores/appState'
 
 interface ToolDef {
@@ -18,9 +18,10 @@ const emit = defineEmits<{
   toggle: [panel: RightPanelId]
 }>()
 
-/// 右侧功能轨条目列表：当前提供「照片信息」，后续新增「编辑 / 调色」等面板时直接追加即可。
+/// 右侧功能轨条目列表：照片信息（I）与胶片调色（E）。
 const tools: ToolDef[] = [
   { id: 'info', label: '照片信息', shortcut: 'I', icon: Info },
+  { id: 'edit', label: '胶片调色', shortcut: 'E', icon: SlidersHorizontal },
 ]
 </script>
 

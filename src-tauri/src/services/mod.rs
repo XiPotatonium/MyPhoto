@@ -1,4 +1,8 @@
+pub mod edit_math;
+pub mod edit_source_service;
+pub mod edit_store;
 pub mod exif_service;
+pub mod export_service;
 pub mod hdr_service;
 pub mod image_cache;
 pub mod image_processor;

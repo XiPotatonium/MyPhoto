@@ -6,6 +6,7 @@ import {
   Clock,
   Focus,
   Image as ImageIcon,
+  Info,
   MapPin,
   RotateCw,
   Star,
@@ -62,9 +63,12 @@ function handleStarClick(star: number) {
 
 <template>
   <aside class="inspector-panel" aria-label="照片信息">
-    <!-- 顶部标题栏 + 右上角关闭按钮 -->
+    <!-- 顶部标题栏 + 右上角关闭按钮（与胶片调色面板保持完全一致的头部节奏） -->
     <div class="inspector-header">
-      <span class="inspector-title">照片信息</span>
+      <div class="inspector-header-left">
+        <Info class="h-3.5 w-3.5 text-[var(--selection-accent)]" aria-hidden="true" />
+        <span class="inspector-title">照片信息</span>
+      </div>
       <button
         type="button"
         class="inspector-close"
@@ -239,12 +243,20 @@ function handleStarClick(star: number) {
 .inspector-header {
   flex: 0 0 40px;
   height: 40px;
-  padding: 0 10px 0 16px;
+  padding: 0 10px 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  background: var(--surface-chrome);
   border-bottom: 1px solid var(--border);
   user-select: none;
+}
+
+.inspector-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .inspector-title {

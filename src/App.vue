@@ -1,31 +1,34 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getOrderedGroupPaths, useAppState } from './stores/appState'
 import { useTheme } from './composables/useTheme'
+import { useEditorStore, flushPendingEditSave } from './editor/store'
+import { DEFAULT_EDIT_SOURCE_MAX_DIM } from './utils/mediaUrl'
 import type { ExifInfo } from './types/exif'
 import type { ImageGroup, SortField, SortOrder } from './types/image'
 import AppHeader from './components/layout/AppHeader.vue'
 import RightToolRail from './components/layout/RightToolRail.vue'
 import StatusBar from './components/layout/StatusBar.vue'
 import InspectorPanel from './components/info/InspectorPanel.vue'
+import DevelopPanel from './components/editor/DevelopPanel.vue'
 import ImageBrowser from './components/browser/ImageBrowser.vue'
-import ImageViewer from './components/viewer/ImageViewer.vue'
+import PhotoStage from './components/viewer/PhotoStage.vue'
 import ConfirmDialog from './components/common/ConfirmDialog.vue'
 import TaskProgressPopups from './components/common/TaskProgressPopups.vue'
 
 const appState = useAppState()
+const editor = useEditorStore()
 const { resolvedTheme, toggleTheme } = useTheme()
 
 const imageBrowserRef = ref<InstanceType<typeof ImageBrowser> | null>(null)
-const imageViewerRef = ref<InstanceType<typeof ImageViewer> | null>(null)
+const photoStageRef = ref<InstanceType<typeof PhotoStage> | null>(null)
+
+const isEditMode = computed(
+  () => appState.state.viewMode === 'view' && appState.state.activeRightPanel === 'edit',
+)
 
 const browserMode = computed(() => (appState.state.viewMode === 'view' ? 'strip' : 'grid'))
-
-const prefetchUrls = computed(() => {
-  if (appState.state.viewMode !== 'view' || !appState.state.currentImage) return []
-  return imageBrowserRef.value?.getAdjacentPhotoUrls(appState.state.currentFilePath) ?? []
-})
 
 const activeDisplayName = computed(() => {
   if (appState.state.viewMode === 'view' && appState.state.currentFilePath) {
@@ -166,19 +169,61 @@ function onKeyDown(e: KeyboardEvent) {
   }
 
   if (appState.state.viewMode === 'view') {
+    // 按住 `\` 键随时查看原图对比（编辑态及已调色照片在信息页/全屏态均可用）
+    if (e.key === '\\' && !hasModifier && (isEditMode.value || editor.state.isEdited)) {
+      e.preventDefault()
+      editor.setShowBefore(true)
+      return
+    }
+
+    if (isEditMode.value) {
+      // 编辑态专属快捷键（支持 Ctrl/Cmd 跨平台）
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) editor.redo()
+        else editor.undo()
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault()
+        editor.redo()
+        return
+      }
+      if (e.key.toLowerCase() === 'w' && !hasModifier) {
+        e.preventDefault()
+        editor.setToolMode('wb-picker')
+        return
+      }
+      if (e.key.toLowerCase() === 'j' && !hasModifier) {
+        e.preventDefault()
+        editor.toggleClipping()
+        return
+      }
+      if (e.key.toLowerCase() === 'c' && !hasModifier) {
+        e.preventDefault()
+        editor.setToolMode('crop')
+        return
+      }
+      if (e.key === 'Enter' && editor.state.toolMode === 'crop' && !hasModifier) {
+        e.preventDefault()
+        editor.clearToolMode()
+        return
+      }
+    }
+
     if ((e.key === '+' || e.key === '=') && !e.altKey) {
       e.preventDefault()
-      imageViewerRef.value?.zoomIn()
+      photoStageRef.value?.zoomIn()
       return
     }
     if (e.key === '-' && !e.altKey) {
       e.preventDefault()
-      imageViewerRef.value?.zoomOut()
+      photoStageRef.value?.zoomOut()
       return
     }
     if (e.key === '0' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
-      imageViewerRef.value?.resetTransform()
+      photoStageRef.value?.resetTransform()
       return
     }
     if (e.key.toLowerCase() === 'r' && !hasModifier) {
@@ -219,6 +264,11 @@ function onKeyDown(e: KeyboardEvent) {
   }
 
   if (e.key === 'Escape') {
+    if (isEditMode.value && editor.state.toolMode !== 'none') {
+      e.preventDefault()
+      editor.clearToolMode()
+      return
+    }
     if (appState.state.activeRightPanel !== null) {
       e.preventDefault()
       appState.setActiveRightPanel(null)
@@ -234,7 +284,28 @@ function onKeyDown(e: KeyboardEvent) {
   // i：快捷切换右侧照片信息面板
   if (e.key.toLowerCase() === 'i' && !hasModifier) {
     e.preventDefault()
-    appState.toggleRightPanel('info')
+    handleToggleRightPanel('info')
+    return
+  }
+
+  // e：快捷切换右侧胶片调色面板（选中照片时自动切入大图编辑态）
+  if (e.key.toLowerCase() === 'e' && !hasModifier) {
+    e.preventDefault()
+    handleToggleRightPanel('edit')
+  }
+}
+
+function onKeyUp(e: KeyboardEvent) {
+  if (e.key === '\\' && editor.state.showBefore) {
+    editor.setShowBefore(false)
+  }
+}
+
+function handleToggleRightPanel(panel: 'info' | 'edit') {
+  const opening = appState.state.activeRightPanel !== panel
+  appState.toggleRightPanel(panel)
+  if (opening && panel === 'edit' && appState.state.currentImage && appState.state.viewMode !== 'view') {
+    appState.setViewMode('view')
   }
 }
 
@@ -291,7 +362,7 @@ function handleDelete() {
   if (targets.length === 0) return
 
   const JPG_RE = /\.(jpg|jpeg|png)$/i
-  const RAW_RE = /\.(raf|tif|tiff|bmp|dng)$/i
+  const RAW_RE = /\.(raf|tif|tiff|bmp|dng|fff|3f)$/i
 
   const hasAnyJpg = targets.some(img => groupPaths(img).some(p => JPG_RE.test(p)))
   const hasAnyRaw = targets.some(img => groupPaths(img).some(p => RAW_RE.test(p)))
@@ -341,12 +412,63 @@ function handleDelete() {
   )
 }
 
+function onBeforeUnload() {
+  void flushPendingEditSave()
+}
+
+let prewarmTimer: number | null = null
+function scheduleEditPrewarm(filePath: string | null) {
+  if (prewarmTimer !== null) {
+    window.clearTimeout(prewarmTimer)
+    prewarmTimer = null
+  }
+  if (!filePath) return
+  prewarmTimer = window.setTimeout(() => {
+    prewarmTimer = null
+    void invoke('prewarm_edit_source', {
+      filePath,
+      maxDim: DEFAULT_EDIT_SOURCE_MAX_DIM,
+    }).catch(() => {})
+  }, 200)
+}
+
+// 切出胶片调色面板（例如切到照片信息或收起侧栏）时仅清理瞬态工具与刷盘，绝不卸载/重载画布
+watch(isEditMode, (editing, prev) => {
+  if (prev && !editing) {
+    editor.clearToolMode()
+    editor.setShowBefore(false)
+    void flushPendingEditSave()
+  }
+})
+
+// 网格态选中停留 200ms 悄悄预热当前选中图；单图态加载完毕后预热下一张图（后端单槽覆盖不堆积）
+watch(
+  () => [appState.state.viewMode, appState.state.currentFilePath, editor.state.loadingSource] as const,
+  ([viewMode, filePath, loading]) => {
+    if (viewMode === 'browse') {
+      scheduleEditPrewarm(filePath)
+    } else if (!loading && filePath) {
+      scheduleEditPrewarm(imageBrowserRef.value?.getNextPhotoPath() ?? null)
+    }
+  },
+)
+
 onMounted(() => {
+  editor.setEditedStateListener((filePath, isEdited) => {
+    imageBrowserRef.value?.setFileEditedLocal(filePath, isEdited)
+  })
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('keyup', onKeyUp)
+  window.addEventListener('beforeunload', onBeforeUnload)
 })
 
 onUnmounted(() => {
+  scheduleEditPrewarm(null)
+  editor.setEditedStateListener(null)
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('keyup', onKeyUp)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  void flushPendingEditSave()
 })
 </script>
 
@@ -372,12 +494,12 @@ onUnmounted(() => {
     <div class="main-layout">
       <main class="center-panel-container">
         <div :class="['viewer-area', appState.state.viewMode === 'view' && 'viewer-area--active']">
-          <ImageViewer
-            ref="imageViewerRef"
+          <PhotoStage
+            ref="photoStageRef"
             :image="appState.state.currentImage"
             :file-path="appState.state.currentFilePath"
             :active="appState.state.viewMode === 'view'"
-            :prefetch-urls="prefetchUrls"
+            :edit-panel-open="isEditMode"
             :can-prev="canNavPrev"
             :can-next="canNavNext"
             @navigate="(dir: -1 | 1) => imageBrowserRef?.navigateImage(dir)"
@@ -402,7 +524,7 @@ onUnmounted(() => {
         </div>
       </main>
 
-      <!-- 右侧面板槽位：按需展开，后续新增编辑/调色面板可直接复用于此槽位 -->
+      <!-- 右侧面板槽位：照片信息与胶片调色共享完全一致的宽度，切换零位移 -->
       <div
         class="right-panel-slot"
         :class="appState.state.activeRightPanel && 'right-panel-slot--open'"
@@ -414,12 +536,17 @@ onUnmounted(() => {
           @close="appState.setActiveRightPanel(null)"
           @rate="applyRatingToTargets"
         />
+        <DevelopPanel
+          v-else-if="appState.state.activeRightPanel === 'edit'"
+          @close="appState.setActiveRightPanel(null)"
+          @exported="() => imageBrowserRef?.reload()"
+        />
       </div>
 
       <!-- 最右侧 40px 竖向功能轨 -->
       <RightToolRail
         :active-panel="appState.state.activeRightPanel"
-        @toggle="appState.toggleRightPanel"
+        @toggle="handleToggleRightPanel"
       />
     </div>
 

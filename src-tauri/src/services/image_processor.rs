@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::models::image::{DirectoryContents, FolderItem, ImageGroup};
+use crate::services::edit_store;
 
 const IMAGE_EXTENSIONS_JPG: &[&str] = &["jpg", "jpeg", "png"];
-const IMAGE_EXTENSIONS_RAW: &[&str] = &["raf", "tif", "tiff", "bmp", "dng"];
+const IMAGE_EXTENSIONS_RAW: &[&str] = &["raf", "tif", "tiff", "bmp", "dng", "fff", "3f"];
 
 fn is_image_file(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
@@ -35,6 +36,7 @@ fn is_jpeg_only_ext(ext: &str) -> bool {
 pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std::io::Error> {
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     let mut groups: HashMap<String, ImageGroup> = HashMap::new();
+    let edited_lower = edit_store::list_edited_filenames_lower(dir_path);
 
     for entry in std::fs::read_dir(dir_path)?.filter_map(|e| e.ok()) {
         let Ok(file_type) = entry.file_type() else {
@@ -65,6 +67,13 @@ pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std
 
         if !is_file {
             continue;
+        }
+
+        // 过滤 macOS 外接硬盘生成的 AppleDouble 元数据文件（`._*`）和隐藏文件
+        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            if fname.starts_with('.') {
+                continue;
+            }
         }
 
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -104,6 +113,7 @@ pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std
             all_paths: Vec::new(),
             file_count: 0,
             is_hdr: false,
+            edited_paths: Vec::new(),
             modified_time: None,
             file_created_time: None,
             exif_info: None,
@@ -111,6 +121,11 @@ pub fn list_directory_contents(dir_path: &Path) -> Result<DirectoryContents, std
 
         group.all_paths.push(path_str.clone());
         group.file_count = group.all_paths.len() as u32;
+        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            if edited_lower.contains(&fname.to_ascii_lowercase()) {
+                group.edited_paths.push(path_str.clone());
+            }
+        }
 
         if is_jpg_ext(ext) {
             // 同组若同时存在 .jpg 与 .png，优先以 .jpg/.jpeg 作为主展示压缩图
@@ -177,6 +192,11 @@ fn scan_single_folder(name: String, path: PathBuf) -> FolderItem {
                 continue;
             }
             let child_path = child.path();
+            if let Some(fname) = child_path.file_name().and_then(|n| n.to_str()) {
+                if fname.starts_with('.') {
+                    continue;
+                }
+            }
             let Some(ext) = child_path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };

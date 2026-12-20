@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ImageOff, Star } from 'lucide-vue-next'
+import { ImageOff, SlidersHorizontal, Star } from 'lucide-vue-next'
 import type { ImageGroup } from '../../types/image'
 import { cn } from '../../lib/utils'
 
@@ -35,6 +35,8 @@ watch(() => props.thumbnailUrl, () => {
 /// 仅在网格大卡片（large）上显示右上角 HDR / 格式徽标；大图底部胶片条保持画面纯净
 const showTopBadges = computed(() => props.size === 'large')
 
+const isEdited = computed(() => (props.image.editedPaths?.length ?? 0) > 0)
+
 const formatBadge = computed<string | null>(() => {
   if (!showTopBadges.value) return null
   const paths = props.image.allPaths?.length
@@ -44,7 +46,7 @@ const formatBadge = computed<string | null>(() => {
   for (const p of paths) {
     const ext = p.split('.').pop()?.toUpperCase()
     if (!ext) continue
-    exts.add(ext === 'JPEG' ? 'JPG' : ext === 'TIFF' ? 'TIF' : ext)
+    exts.add(ext === 'JPEG' ? 'JPG' : ext === 'TIFF' ? 'TIF' : ext === 'FFF' ? '3F' : ext)
   }
   const list = Array.from(exts)
   if (list.length === 0) return null
@@ -100,7 +102,10 @@ const labelTitle = computed(() => props.variantTitle || props.image.baseName)
         </div>
 
         <!-- 右上角语义徽标：紧贴照片本身右上角，仅网格大卡片显示 -->
-        <div v-if="showTopBadges && (image.isHdr || formatBadge)" class="badge-stack">
+        <div v-if="showTopBadges && (isEdited || image.isHdr || formatBadge)" class="badge-stack">
+          <span v-if="isEdited" class="edited-badge" title="已保存非破坏调色参数">
+            <SlidersHorizontal class="h-2.5 w-2.5" aria-hidden="true" />
+          </span>
           <span v-if="image.isHdr" class="hdr-badge">HDR</span>
           <span v-if="formatBadge" class="format-badge">{{ formatBadge }}</span>
         </div>
@@ -391,6 +396,18 @@ const labelTitle = computed(() => props.variantTitle || props.image.baseName)
   align-items: center;
   gap: 4px;
   pointer-events: none;
+}
+
+.edited-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  background: rgb(14 13 12 / 0.82);
+  border: 1px solid var(--selection-border-amber);
+  color: var(--selection-accent);
 }
 
 .hdr-badge {

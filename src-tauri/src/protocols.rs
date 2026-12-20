@@ -11,9 +11,12 @@ use std::sync::LazyLock;
 use tauri::http::{Response, StatusCode, header};
 use tokio::sync::Semaphore;
 
+use crate::services::edit_source_service::{self, DEFAULT_EDIT_PREVIEW_MAX_DIM};
 use crate::services::thumbnail_service::{self, DEFAULT_THUMBNAIL_SIZE};
 
-const ALLOWED_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "raf", "tif", "tiff", "bmp", "dng"];
+const ALLOWED_IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "raf", "tif", "tiff", "bmp", "dng", "fff", "3f",
+];
 
 /// 限制缩略图并发生成数，避免前端首屏同时请求上百张图造成线程/IO 过载。
 static THUMB_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
@@ -42,6 +45,15 @@ pub fn register_media_protocols(
 
             tauri::async_runtime::spawn(async move {
                 let response = handle_photo_request(&uri_path).await;
+                responder.respond(response);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("editsrc", |_ctx, request, responder| {
+            let uri_path = request.uri().path().to_string();
+            let query = request.uri().query().map(|q| q.to_string());
+
+            tauri::async_runtime::spawn(async move {
+                let response = handle_editsrc_request(&uri_path, query.as_deref()).await;
                 responder.respond(response);
             });
         })
@@ -92,6 +104,31 @@ async fn handle_photo_request(uri_path: &str) -> Response<Vec<u8>> {
             .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error")),
         Err(e) => {
             log::warn!("[photo://] failed for {}: {}", path.display(), e);
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+        }
+    }
+}
+
+async fn handle_editsrc_request(uri_path: &str, query: Option<&str>) -> Response<Vec<u8>> {
+    let path = match decode_and_validate_image_path(uri_path).await {
+        Ok(p) => p,
+        Err((status, msg)) => return error_response(status, msg),
+    };
+
+    let max_dim = query
+        .and_then(|q| parse_query_u32(q, "max"))
+        .unwrap_or(DEFAULT_EDIT_PREVIEW_MAX_DIM);
+
+    match edit_source_service::load_edit_preview_packet(&path, max_dim).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(bytes.as_ref().clone())
+            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error")),
+        Err(e) => {
+            log::warn!("[editsrc://] failed for {}: {}", path.display(), e);
             error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
         }
     }

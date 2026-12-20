@@ -42,7 +42,7 @@ pub fn read_metadata(file_path: &Path) -> Result<(ExifInfo, bool), crate::error:
             Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
             Err(e) => return Err(e),
         },
-        Some("tif") | Some("tiff") => match tiff::read_exif_tiff(file_path) {
+        Some("tif") | Some("tiff") | Some("fff") | Some("3f") => match tiff::read_exif_tiff(file_path) {
             Ok(info) => (info, false),
             Err(crate::error::AppError::Exif(_)) => (ExifInfo::default(), false),
             Err(e) => return Err(e),
@@ -120,6 +120,9 @@ fn read_image_dimensions(file_path: &Path, ext: Option<&str>) -> Option<(u32, u3
                 }
             }
             None
+        }
+        Some("fff") | Some("3f") => {
+            crate::services::raw_decoders::fff_decoder::read_tiff_or_fff_dimensions(file_path)
         }
         // 标准格式（JPG/PNG/TIFF/BMP 等）：image crate 直接读取文件头
         _ => {
@@ -209,7 +212,7 @@ pub fn write_exif_fields(
             Some("raf") => raf_paths.push(p),
             Some("tif") | Some("tiff") => tiff_paths.push(p),
             Some("dng") => dng_paths.push(p),
-            Some("bmp") => unsupported_write_paths.push(p),
+            Some("bmp") | Some("fff") | Some("3f") => unsupported_write_paths.push(p),
             _ => jpg_paths.push(p),
         }
     }

@@ -1234,7 +1234,26 @@ function updateImageRating(rating: number) {
 
 const JPG_EXT_RE = /\.(jpg|jpeg|png)$/i
 const JPEG_ONLY_RE = /\.(jpg|jpeg)$/i
-const RAW_EXT_RE = /\.(raf|tif|tiff|bmp|dng)$/i
+const RAW_EXT_RE = /\.(raf|tif|tiff|bmp|dng|fff|3f)$/i
+
+/// 编辑参数保存/重置后即时同步图片组的 `editedPaths`，零刷新更新网格“已编辑”徽标
+function setFileEditedLocal(filePath: string, isEdited: boolean) {
+  const lower = filePath.toLowerCase()
+  for (const img of rawImages.value) {
+    const matches = (img.allPaths ?? []).some(p => p.toLowerCase() === lower)
+    if (!matches) continue
+    const cur = img.editedPaths ? [...img.editedPaths] : []
+    const idx = cur.findIndex(p => p.toLowerCase() === lower)
+    if (isEdited && idx === -1) {
+      cur.push(filePath)
+      img.editedPaths = cur
+    } else if (!isEdited && idx >= 0) {
+      cur.splice(idx, 1)
+      img.editedPaths = cur
+    }
+    break
+  }
+}
 
 // 前端直接移除已删除的文件路径并同步更新 allPaths / jpgPath / rawPath / fileCount
 function removeImages(paths: string[]) {
@@ -1315,6 +1334,20 @@ function getAdjacentPhotoUrls(activeFilePath: string | null): string[] {
   return result
 }
 
+/// 返回当前选中项相邻下一张图片的主文件路径（供编辑态单槽后台预热）。
+function getNextPhotoPath(): string | null {
+  const idx = selectedIndex.value
+  if (idx < 0) return null
+  for (let probe = idx + 1; probe < entries.value.length; probe++) {
+    const entry = entries.value[probe]
+    if (entry.kind === 'image') {
+      const ordered = getOrderedGroupPaths(entry.image)
+      return entry.image.jpgPath || ordered[0] || entry.image.rawPath || null
+    }
+  }
+  return null
+}
+
 // Strip 模式：将纵向滚轮转换为横向滚动
 function onStripWheel(e: WheelEvent) {
   const el = stripScrollerRef.value?.$el as HTMLElement | undefined
@@ -1331,9 +1364,11 @@ defineExpose({
   selectedIndices,
   selectedImages,
   getAdjacentPhotoUrls,
+  getNextPhotoPath,
   images,
   updateImageRating,
   setImageRatingLocal,
+  setFileEditedLocal,
   removeImages,
   reload: loadDirectory,
 })

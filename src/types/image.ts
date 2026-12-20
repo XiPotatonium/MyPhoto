@@ -7,6 +7,7 @@ export interface ImageGroup {
   allPaths: string[]
   fileCount: number
   isHdr: boolean
+  editedPaths?: string[]
   modifiedTime: string | null
   fileCreatedTime: string | null
   exifInfo: ExifInfo | null

@@ -12,6 +12,9 @@ pub struct ImageGroup {
     pub all_paths: Vec<String>,
     pub file_count: u32,
     pub is_hdr: bool,
+    /// 组内存在非默认编辑参数的具体文件路径列表（来自目录级 `.myphoto/edits.json`）
+    #[serde(default)]
+    pub edited_paths: Vec<String>,
     pub modified_time: Option<String>,
     pub file_created_time: Option<String>,
     pub exif_info: Option<ExifInfo>,
