@@ -402,6 +402,7 @@ function handleDelete() {
       if (paths.length > 0) {
         try {
           await invoke('move_to_trash', { paths })
+          editor.invalidatePaths(paths)
           imageBrowserRef.value?.removeImages(paths)
         } catch (err) {
           console.error('Failed to delete:', err)
@@ -417,11 +418,22 @@ function onBeforeUnload() {
 }
 
 let prewarmTimer: number | null = null
-function scheduleEditPrewarm(filePath: string | null) {
+let gpuPreheatTimer: number | null = null
+
+function clearPrewarmTimers() {
   if (prewarmTimer !== null) {
     window.clearTimeout(prewarmTimer)
     prewarmTimer = null
   }
+  if (gpuPreheatTimer !== null) {
+    window.clearTimeout(gpuPreheatTimer)
+    gpuPreheatTimer = null
+  }
+}
+
+/// 网格态选中停留 200ms 时让 Rust 后台单槽预热重格式（TIF/3F/Ultra HDR）
+function scheduleRustPrewarm(filePath: string | null) {
+  clearPrewarmTimers()
   if (!filePath) return
   prewarmTimer = window.setTimeout(() => {
     prewarmTimer = null
@@ -430,6 +442,19 @@ function scheduleEditPrewarm(filePath: string | null) {
       maxDim: DEFAULT_EDIT_SOURCE_MAX_DIM,
     }).catch(() => {})
   }, 200)
+}
+
+/// 单图态当前帧就绪 40ms 后，直接把「下一张 + 上一张 + 同组格式」预热上传进 WebGPU 显存滑动缓存池
+function scheduleGpuPreheat(activeFilePath: string | null) {
+  clearPrewarmTimers()
+  if (!activeFilePath) return
+  gpuPreheatTimer = window.setTimeout(() => {
+    gpuPreheatTimer = null
+    const targets = imageBrowserRef.value?.getAdjacentPhotoPaths(activeFilePath) ?? []
+    if (targets.length > 0) {
+      void editor.preheatAdjacent(targets)
+    }
+  }, 40)
 }
 
 // 切出胶片调色面板（例如切到照片信息或收起侧栏）时仅清理瞬态工具与刷盘，绝不卸载/重载画布
@@ -441,14 +466,22 @@ watch(isEditMode, (editing, prev) => {
   }
 })
 
-// 网格态选中停留 200ms 悄悄预热当前选中图；单图态加载完毕后预热下一张图（后端单槽覆盖不堆积）
+// 网格态选中停留 200ms 预热重格式到 Rust 内存；单图态加载完毕 40ms 后直接预热相邻照片到 GPU 显存
 watch(
-  () => [appState.state.viewMode, appState.state.currentFilePath, editor.state.loadingSource] as const,
+  () => [
+    appState.state.viewMode,
+    appState.state.currentFilePath,
+    editor.state.loadingSource,
+    editor.state.sourceEpoch,
+  ] as const,
   ([viewMode, filePath, loading]) => {
     if (viewMode === 'browse') {
-      scheduleEditPrewarm(filePath)
-    } else if (!loading && filePath) {
-      scheduleEditPrewarm(imageBrowserRef.value?.getNextPhotoPath() ?? null)
+      editor.cancelPreheat()
+      scheduleRustPrewarm(filePath)
+    } else if (!loading && filePath && editor.state.filePath === filePath && editor.state.sourceMeta) {
+      scheduleGpuPreheat(filePath)
+    } else {
+      clearPrewarmTimers()
     }
   },
 )
@@ -463,7 +496,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  scheduleEditPrewarm(null)
+  clearPrewarmTimers()
+  editor.cancelPreheat()
   editor.setEditedStateListener(null)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keyup', onKeyUp)

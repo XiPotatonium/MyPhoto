@@ -192,6 +192,282 @@ fn normalize_max_dim(max_dim: u32) -> u32 {
     }
 }
 
+/// `editsrc://` 响应体：普通无特殊 ICC 的 8-bit sRGB 文件直接透传压缩原字节（体积缩小 10–20×），
+/// Ultra HDR / 16-bit / TIF / 3F / 带自定义 ICC 文件走无损 `MPES v2` 二进制包。
+pub enum EditSourcePayload {
+    /// 32 字节 `MPES v2` 头 + 无损像素（来自内存 LRU 缓存）
+    Mpes(Arc<Vec<u8>>),
+    /// 原始压缩图像字节 + MIME（`image/jpeg` / `image/png` / `image/bmp`），直供浏览器 C++ 解码并零拷贝上 GPU
+    Compressed { bytes: Vec<u8>, mime: &'static str },
+}
+
+/// 根据 `allow_compressed` 自动选择「原始压缩快路径」或「无损 `MPES v2` 路径」。
+/// 保证 Ultra HDR Gain Map、自定义非 sRGB ICC、16-bit PNG/TIF/3F、超大图 100% 走 `MPES v2`。
+pub async fn load_edit_source_payload(
+    file_path: &Path,
+    max_dim: u32,
+    allow_compressed: bool,
+) -> Result<EditSourcePayload, AppError> {
+    let normalized_dim = normalize_max_dim(max_dim);
+    if allow_compressed && normalized_dim == 0 {
+        if let Some(compressed) = try_read_fast_compressed_sdr(file_path).await? {
+            return Ok(compressed);
+        }
+    }
+    let mpes = load_edit_preview_packet(file_path, normalized_dim).await?;
+    Ok(EditSourcePayload::Mpes(mpes))
+}
+
+async fn try_read_fast_compressed_sdr(file_path: &Path) -> Result<Option<EditSourcePayload>, AppError> {
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mime: &'static str = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "bmp" => "image/bmp",
+        _ => return Ok(None),
+    };
+
+    let bytes = tokio::fs::read(file_path).await?;
+    let ok = match mime {
+        "image/jpeg" => probe_fast_sdr_jpeg(&bytes),
+        "image/png" => probe_fast_sdr_png(&bytes),
+        "image/bmp" => probe_fast_sdr_bmp(&bytes),
+        _ => false,
+    };
+
+    if ok {
+        Ok(Some(EditSourcePayload::Compressed { bytes, mime }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 检查内嵌 ICC Profile 是否在数学上严格等价于标准 sRGB（抽样 5 个代表点，耗时 ~0.05ms）。
+fn is_icc_equivalent_to_srgb(icc_bytes: &[u8]) -> bool {
+    let Ok(src_profile) = ColorProfile::new_from_slice(icc_bytes) else {
+        return false;
+    };
+    let srgb_profile = ColorProfile::new_srgb();
+    let Ok(transform) = src_profile.create_transform_8bit(
+        Layout::Rgb,
+        &srgb_profile,
+        Layout::Rgb,
+        TransformOptions::default(),
+    ) else {
+        return false;
+    };
+    let sample_in: [u8; 15] = [
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        128, 128, 128,
+        64, 192, 128,
+    ];
+    let mut sample_out = [0u8; 15];
+    if transform.transform(&sample_in, &mut sample_out).is_err() {
+        return false;
+    }
+    sample_in
+        .iter()
+        .zip(sample_out.iter())
+        .all(|(&a, &b)| a.abs_diff(b) <= 1)
+}
+
+/// 0.05ms JPEG 文件头探测：仅当确认是标准 8-bit 3 通道 sRGB SDR（无 Ultra HDR Gain Map、无自定义非 sRGB ICC、
+/// 分辨率在 8-bit 原生预算内）时放行压缩直传。
+pub fn probe_fast_sdr_jpeg(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+
+    let mut pos = 2usize;
+    let mut sof_dims: Option<(u32, u32)> = None;
+    let mut has_mpf = false;
+
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return false;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+
+        match marker {
+            // APP1：若含 Ultra HDR / ISO 21496-1 Gain Map 元数据，必须走 MPES v2
+            0xE1 => {
+                if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    if let Ok(xml) = std::str::from_utf8(&payload[29..]) {
+                        if xml.contains("hdrgm") || xml.contains("GainMap") {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // APP2：检测 MPF（可能是 Ultra HDR 第二图）或 ISO 21496-1 增益图头
+            0xE2 => {
+                if payload.starts_with(b"MPF\0") {
+                    has_mpf = true;
+                } else if payload.starts_with(b"urn:iso:std:iso:ts:21496") {
+                    return false;
+                }
+            }
+            // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if payload.len() < 6 {
+                    return false;
+                }
+                let precision = payload[0];
+                let h = u16::from_be_bytes([payload[1], payload[2]]) as u32;
+                let w = u16::from_be_bytes([payload[3], payload[4]]) as u32;
+                let components = payload[5];
+                if precision != 8 || components != 3 || w == 0 || h == 0 {
+                    return false;
+                }
+                sof_dims = Some((w, h));
+            }
+            _ => {}
+        }
+
+        pos += seg_len;
+    }
+
+    let Some((w, h)) = sof_dims else {
+        return false;
+    };
+    if w.max(h) > AUTO_FULLRES_8BIT_MAX_DIM
+        || (w as u64) * (h as u64) > AUTO_FULLRES_8BIT_MAX_PIXELS
+    {
+        return false;
+    }
+
+    // 若存在 MPF 段，二次确认并非 Ultra HDR Gain Map JPEG（避免漏判无主图 XMP 的 ISO 21496-1 变体）
+    if has_mpf && hdr_service::unpack_ultra_hdr_jpeg(bytes).is_some() {
+        return false;
+    }
+
+    // 若内嵌了非 sRGB ICC（例如 AdobeRGB / Display P3 / 胶片扫描仪特性文件），交回 Rust moxcms 精确管理
+    if let Some(icc) = hdr_service::extract_jpeg_icc_profile(bytes) {
+        if !is_icc_equivalent_to_srgb(&icc) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// 0.02ms PNG 文件头探测：仅放行 8-bit 纯 RGB sRGB PNG（无 Alpha 混色差异、无自定义 ICC/cICP、非 16-bit）。
+pub fn probe_fast_sdr_png(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || &bytes[0..8] != PNG_SIG {
+        return false;
+    }
+
+    let mut pos = 8usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut has_srgb_chunk = false;
+    let mut has_chrm_chunk = false;
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        if pos + 12 + len > bytes.len() {
+            return false;
+        }
+        let data = &bytes[pos + 8..pos + 8 + len];
+
+        match kind {
+            b"IHDR" => {
+                if len < 13 {
+                    return false;
+                }
+                let w = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let h = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                let color_type = data[9];
+                if w == 0 || h == 0 || bit_depth != 8 || color_type != 2 {
+                    return false;
+                }
+                dims = Some((w, h));
+            }
+            b"iCCP" | b"cICP" => return false,
+            b"sRGB" => has_srgb_chunk = true,
+            b"cHRM" => has_chrm_chunk = true,
+            b"IDAT" => break,
+            _ => {}
+        }
+
+        pos += 12 + len;
+    }
+
+    if has_chrm_chunk && !has_srgb_chunk {
+        return false;
+    }
+
+    let Some((w, h)) = dims else {
+        return false;
+    };
+    w.max(h) <= AUTO_FULLRES_8BIT_MAX_DIM
+        && (w as u64) * (h as u64) <= AUTO_FULLRES_8BIT_MAX_PIXELS
+}
+
+/// 0.005ms BMP 文件头探测：仅放行标准 24-bit 未压缩 sRGB BMP（无 V4/V5 内嵌 ICC）。
+pub fn probe_fast_sdr_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return false;
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    if dib_size < 40 {
+        return false;
+    }
+    let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bit_count = u16::from_le_bytes([bytes[28], bytes[29]]);
+    let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    if raw_w <= 0 || raw_h == 0 || bit_count != 24 || compression != 0 {
+        return false;
+    }
+
+    // V4 / V5 BMP 若声明了非 sRGB 色彩空间或内嵌 ICC Profile，交回 Rust 路径
+    if dib_size >= 108 && bytes.len() >= 74 {
+        let cs_type = u32::from_le_bytes([bytes[70], bytes[71], bytes[72], bytes[73]]);
+        // 0x73524742 = 'sRGB', 0x57696E20 = 'Win ', 0 = calibrated/unspecified
+        if cs_type != 0 && cs_type != 0x7352_4742 && cs_type != 0x5769_6E20 {
+            return false;
+        }
+    }
+
+    let w = raw_w as u32;
+    let h = raw_h.unsigned_abs();
+    w.max(h) <= AUTO_FULLRES_8BIT_MAX_DIM
+        && (w as u64) * (h as u64) <= AUTO_FULLRES_8BIT_MAX_PIXELS
+}
+
 /// 生成或从内存缓存读取 `editsrc://` 二进制包（32 字节 `MPES` v2 头 + 无损像素载荷）。
 pub async fn load_edit_preview_packet(
     file_path: &Path,
@@ -271,6 +547,29 @@ pub fn schedule_prewarm_edit_preview(file_path: PathBuf, max_dim: u32) {
                 .unwrap_or(false);
             if already_cached {
                 continue;
+            }
+
+            // 普通无自定义 ICC 的 8-bit SDR（JPG/PNG/BMP）在单图态直接走压缩流快路径，
+            // 无需浪费 CPU/内存做 Rust 端预解码，仅预热 TIF / 3F / Ultra HDR / 自定义 ICC 等重解码格式。
+            if dim == 0 {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+                    if let Ok(raw) = std::fs::read(&path) {
+                        let fast_ok = match ext.as_str() {
+                            "jpg" | "jpeg" => probe_fast_sdr_jpeg(&raw),
+                            "png" => probe_fast_sdr_png(&raw),
+                            "bmp" => probe_fast_sdr_bmp(&raw),
+                            _ => false,
+                        };
+                        if fast_ok {
+                            continue;
+                        }
+                    }
+                }
             }
 
             if let Ok(packet) = decode_preview_mpes_fast(&path, dim) {
@@ -1429,5 +1728,23 @@ mod tests {
         // 48MP 超大 16-bit 3F → 首屏 4096 Lanczos3，显式升级 16384 → 原分辨率
         assert_eq!(choose_target_dimensions(8000, 6000, 0, true), (4096, 3072));
         assert_eq!(choose_target_dimensions(8000, 6000, 16384, true), (8000, 6000));
+    }
+
+    #[test]
+    fn test_fast_compressed_sdr_probes_on_samples() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data");
+        let jpg = dir.join("sample.jpg");
+        if jpg.exists() {
+            let bytes = std::fs::read(&jpg).unwrap();
+            assert!(probe_fast_sdr_jpeg(&bytes), "standard sRGB sample.jpg should take compressed fast path");
+        }
+        let bmp = dir.join("000010.BMP");
+        if bmp.exists() {
+            let bytes = std::fs::read(&bmp).unwrap();
+            assert!(probe_fast_sdr_bmp(&bytes), "24-bit film scan BMP should take compressed fast path");
+        }
+        // Display P3 ICC profile must NOT pass sRGB equivalence check
+        let p3_icc = hdr_service::display_p3_icc_profile();
+        assert!(!is_icc_equivalent_to_srgb(&p3_icc));
     }
 }

@@ -51,10 +51,10 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 const fallbackImgRef = ref<HTMLImageElement | null>(null)
 
 let renderer: WebGpuEditRenderer | null = null
+let rendererReady = false
 let resizeObserver: ResizeObserver | null = null
 let renderRafId: number | null = null
 let zoomRafId: number | null = null
-let lastUploadedFilePath: string | null = null
 let wasActive = false
 let inactiveClearTimer: number | null = null
 
@@ -432,7 +432,7 @@ function onViewportPointerDown(e: PointerEvent) {
     if (fragU >= 0 && fragU <= 1 && fragV >= 0 && fragV <= 1) {
       const mapped = mapDisplayUvToSourceUv(fragU, fragV, currentGeometry.value, isCropMode.value)
       if (mapped.inBounds) {
-        editor.applySampleAtSourceUv(mapped.u, mapped.v)
+        void editor.applySampleAtSourceUv(mapped.u, mapped.v)
       }
     }
     return
@@ -643,17 +643,27 @@ onMounted(async () => {
     try {
       const caps = await renderer.init()
       editor.setWebGpuStatus(caps.hdrCanvasActive, caps.displayIsHdr, null)
-      if (props.active && editor.sourcePacket.value) {
-        renderer.uploadSource(editor.sourcePacket.value)
-        lastUploadedFilePath = editor.state.filePath
-        updateViewportMetrics()
-        snapTransform(fitScale.value, 0, 0)
-        scheduleRender(props.editPanelOpen)
+      const r = renderer
+      editor.registerGpuBridge({
+        getMaxTextureDim: () => r.getMaxTextureDim(),
+        hasCached: (p) => r.hasCachedSource(p),
+        activateCached: (p) => r.activateCachedSource(p),
+        uploadAndActivate: (p, input) => r.uploadAndActivateSource(p, input),
+        preheat: (p, input, film) => r.preheatSource(p, input, film),
+        sampleLinearRgb5x5: (u, v) => r.sampleLinearRgb5x5(u, v),
+        clearActiveScreen: () => r.clearActiveScreen(),
+        clearAll: () => r.clearSource(),
+      })
+      rendererReady = true
+      if (props.active && props.filePath) {
+        void editor.openFile(props.filePath)
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       editor.setWebGpuStatus(false, false, msg)
+      editor.registerGpuBridge(null)
       useImgFallback.value = true
+      rendererReady = true
       renderer.destroy()
       renderer = null
       if (props.active && props.filePath) {
@@ -669,6 +679,9 @@ onUnmounted(() => {
   stopZoomAnimation()
   resizeObserver?.disconnect()
   if (renderRafId !== null) window.cancelAnimationFrame(renderRafId)
+  editor.cancelPreheat()
+  editor.registerGpuBridge(null)
+  rendererReady = false
   renderer?.destroy()
   renderer = null
 })
@@ -682,12 +695,11 @@ watch(
     clearInactiveTimer()
 
     if (!active) {
-      // 退出单图回网格：等 240ms 折叠过渡结束后释放源图纹理，保留 GPUDevice 常驻
+      editor.cancelPreheat()
+      // 退出单图回网格：等 240ms 折叠过渡结束后释放显存池，保留 GPUDevice 常驻
       inactiveClearTimer = window.setTimeout(() => {
         inactiveClearTimer = null
         if (!props.active) {
-          lastUploadedFilePath = null
-          renderer?.clearSource()
           void editor.releaseSource()
           if (useImgFallback.value) {
             void loadFallbackImage(null)
@@ -697,19 +709,26 @@ watch(
       return
     }
 
-    // 从网格进入另一张新图时先清掉旧帧，避免打开瞬间闪过上次那张图
-    if (enteringViewer && lastUploadedFilePath && lastUploadedFilePath !== filePath) {
-      lastUploadedFilePath = null
-      renderer?.clearSource()
-    }
-
     if (useImgFallback.value) {
       void loadFallbackImage(filePath)
       return
     }
 
+    if (!rendererReady) return
+
+    // 从网格进入另一张新图时先清掉旧帧（不动缓存池），避免打开瞬间闪过上次那张图
+    if (enteringViewer && editor.state.filePath && editor.state.filePath !== filePath) {
+      renderer?.clearActiveScreen()
+    }
+
     if (filePath) {
-      if (enteringViewer && lastUploadedFilePath === filePath && editor.sourcePacket.value) {
+      if (
+        enteringViewer &&
+        editor.state.filePath === filePath &&
+        editor.state.sourceMeta &&
+        renderer?.hasCachedSource(filePath)
+      ) {
+        renderer.activateCachedSource(filePath)
         updateViewportMetrics()
         snapTransform(fitScale.value, 0, 0)
         scheduleRender(props.editPanelOpen)
@@ -717,43 +736,24 @@ watch(
         void editor.openFile(filePath)
       }
     } else {
-      lastUploadedFilePath = null
-      renderer?.clearSource()
       void editor.releaseSource()
     }
   },
   { immediate: true },
 )
 
-// 源图数据包到达（新图或超大图放大原地升级）
+// 切换到新照片（无论显存瞬切命中还是冷加载完成）时重置 Fit 视图并首帧渲染
 watch(
-  () => editor.sourcePacket.value,
-  (pkt) => {
-    if (useImgFallback.value) return
-    if (!pkt) {
-      lastUploadedFilePath = null
-      renderer?.clearSource()
-      return
-    }
-    if (!renderer) return
-
-    const isInPlaceUpgrade =
-      lastUploadedFilePath !== null && lastUploadedFilePath === editor.state.filePath
-    lastUploadedFilePath = editor.state.filePath
-    renderer.uploadSource(pkt)
-
-    if (isInPlaceUpgrade) {
-      // 超大扫描图放大升级为原生全分辨率：原地无缝提锐，不重置当前缩放和平移焦点
-      scheduleRender(false)
-    } else {
-      updateViewportMetrics()
-      snapTransform(fitScale.value, 0, 0)
-      scheduleRender(props.editPanelOpen)
-    }
+  () => editor.state.sourceEpoch,
+  () => {
+    if (!props.active || useImgFallback.value || !editor.state.sourceMeta) return
+    updateViewportMetrics()
+    snapTransform(fitScale.value, 0, 0)
+    scheduleRender(props.editPanelOpen)
   },
 )
 
-// 编辑参数变化实时重绘
+// 编辑参数变化或超大图原地升级全分辨率时实时重绘（不重置缩放和平移焦点）
 watch(
   () => editor.state.renderVersion,
   () => {

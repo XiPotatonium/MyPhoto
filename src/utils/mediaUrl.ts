@@ -39,14 +39,17 @@ export function buildPhotoUrl(
 export const DEFAULT_EDIT_SOURCE_MAX_DIM = 0
 
 /**
- * 构建 `editsrc://` 自定义二进制协议 URL：
- * 返回 32 字节 `MPES v2` 头 + 无损紧凑像素，直灌 WebGPU Ingest + Mipmap 管线。
+ * 构建 `editsrc://` 自定义协议 URL：
+ * - `allowFast = true` 且 `maxDim = 0` 时，普通 8-bit sRGB JPG/PNG/BMP 直接透传原文件压缩字节；
+ * - Ultra HDR / 带自定义 ICC / 16-bit / TIF / 3F 自动返回无损 `MPES v2` 二进制包。
  */
 export function buildEditSourceUrl(
   filePath: string | null | undefined,
   maxDim: number = DEFAULT_EDIT_SOURCE_MAX_DIM,
+  allowFast = true,
 ): string | null {
   if (!filePath) return null
   const base = convertFileSrc(filePath, 'editsrc')
-  return `${base}?max=${Math.round(maxDim)}`
+  const fastFlag = allowFast && Math.round(maxDim) === 0 ? '&fast=1' : ''
+  return `${base}?max=${Math.round(maxDim)}${fastFlag}`
 }

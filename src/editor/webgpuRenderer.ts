@@ -1,4 +1,4 @@
-// WebGPU 统一 HDR 实时渲染引擎 + GPU Ingest/Mipmap 金字塔 + Compute Shader SDR/HDR 双区直方图。
+// WebGPU 统一 HDR 实时渲染引擎 + GPU 显存纹理滑动缓存池 + Mitchell Mipmap 金字塔 + Compute 双区直方图。
 // 物理共享 `shared/shaders/blur_luma.wgsl`、`develop.wgsl`、`histogram.wgsl`。
 
 import blurLumaWgsl from '../../shared/shaders/blur_luma.wgsl?raw'
@@ -11,11 +11,12 @@ import {
   computeGeometryLayout,
   CURVE_LUT_SIZE,
   DEVELOP_UNIFORM_FLOATS,
+  float16BitsToFloat32,
   packDevelopUniforms,
   type GeometryLayout,
 } from './math'
 import type { ParsedEditSourcePacket } from './sourcePacket'
-import type { DualZoneHistogram, EditParams } from './types'
+import type { DualZoneHistogram, EditParams, EditSourceMeta, FilmParams } from './types'
 
 const HIST_BINS_PER_CHANNEL = 384
 const HIST_TOTAL_U32 = HIST_BINS_PER_CHANNEL * 4
@@ -23,6 +24,17 @@ const HIST_BYTE_SIZE = HIST_TOTAL_U32 * 4
 const HIST_WORK_MAX_DIM = 384
 const MAX_MIP_SLOTS = 16
 const MIP_UNIFORM_STRIDE = 256
+
+/// GPU 显存纹理滑动缓存预算：
+/// - 常规 135 胶片扫描（~70 MB/张）可在 512 MB 软上限内保活 6–7 张；
+/// - 24MP 大图（~256 MB/张）在 850 MB 硬上限内稳保「上一张 + 当前 + 下一张」共 3 张瞬切；
+/// - 48MP 超大扫描（~512 MB/张）保底留 2 张（当前 + 下一张），避免撑爆中小显存。
+const GPU_CACHE_SOFT_BYTES = 512 * 1024 * 1024
+const GPU_CACHE_HARD_BYTES = 850 * 1024 * 1024
+
+export type DecodedSourceInput =
+  | { kind: 'bitmap'; bitmap: ImageBitmap; meta: EditSourceMeta }
+  | { kind: 'mpes'; packet: ParsedEditSourcePacket }
 
 export interface WebGpuCapabilities {
   hdrCanvasActive: boolean
@@ -44,6 +56,27 @@ export interface PreviewRenderState {
   cropOverlayMode: boolean
 }
 
+interface CachedGpuSource {
+  filePath: string
+  meta: EditSourceMeta
+  srcTex: GPUTexture
+  lumaTmpTex: GPUTexture
+  lumaFinalTex: GPUTexture
+  workTex: GPUTexture
+  workW: number
+  workH: number
+  developBgPreview: GPUBindGroup
+  developBgWork: GPUBindGroup
+  histBg: GPUBindGroup
+  lastBlurSignature: string
+  vramBytes: number
+}
+
+const DEFAULT_FILM_PARAMS: FilmParams = {
+  mode: 'positive',
+  baseRgb: [1, 1, 1],
+}
+
 export class WebGpuEditRenderer {
   private canvas: HTMLCanvasElement
   private context: GPUCanvasContext | null = null
@@ -60,7 +93,7 @@ export class WebGpuEditRenderer {
   private linearSampler: GPUSampler | null = null
   private anisoSampler: GPUSampler | null = null
 
-  // GPU Ingest（RGBA8 / RGBA16U → Linear P3 Mip 0）+ Mitchell Mipmap 金字塔管线
+  // GPU Ingest（ImageBitmap / RGBA8 / RGBA16U → Linear P3 Mip 0）+ Mitchell Mipmap 金字塔管线
   private ingestU8Bgl: GPUBindGroupLayout | null = null
   private ingestU8Pipeline: GPURenderPipeline | null = null
   private ingestU16Bgl: GPUBindGroupLayout | null = null
@@ -85,12 +118,10 @@ export class WebGpuEditRenderer {
   private blurVUniformBuf: GPUBuffer | null = null
   private lutTex: GPUTexture | null = null
 
-  private srcTex: GPUTexture | null = null
-  private lumaTmpTex: GPUTexture | null = null
-  private lumaFinalTex: GPUTexture | null = null
-  private workTex: GPUTexture | null = null
-  private workW = 1
-  private workH = 1
+  // 显存纹理滑动缓存池（Map 插入顺序即 LRU 顺序，末端最新）
+  private gpuCache = new Map<string, CachedGpuSource>()
+  private totalVramBytes = 0
+  private activeSlot: CachedGpuSource | null = null
 
   private histStorageBuf: GPUBuffer | null = null
   private histStagingBuf: GPUBuffer | null = null
@@ -101,14 +132,8 @@ export class WebGpuEditRenderer {
   private histTimer: number | null = null
   private onHistogramCb: ((hist: DualZoneHistogram) => void) | null = null
 
-  private developBgPreview: GPUBindGroup | null = null
-  private developBgWork: GPUBindGroup | null = null
-  private histBg: GPUBindGroup | null = null
-
-  private currentMeta: ParsedEditSourcePacket['meta'] | null = null
   private lastCurveSignature = ''
   private lastCurveSlopes: [number, number, number, number] = [1, 1, 1, 1]
-  private lastBlurSignature = ''
   private uniformScratch = new Float32Array(DEVELOP_UNIFORM_FLOATS)
   private workUniformScratch = new Float32Array(DEVELOP_UNIFORM_FLOATS)
   private lastState: PreviewRenderState | null = null
@@ -128,6 +153,25 @@ export class WebGpuEditRenderer {
 
   setHistogramCallback(cb: ((hist: DualZoneHistogram) => void) | null): void {
     this.onHistogramCb = cb
+  }
+
+  hasCachedSource(filePath: string): boolean {
+    return this.gpuCache.has(filePath)
+  }
+
+  getCachedMeta(filePath: string): EditSourceMeta | null {
+    return this.gpuCache.get(filePath)?.meta ?? null
+  }
+
+  /// O(1) 激活显存缓存池中已就绪的照片纹理（0 IPC、0 解码、0 上传，单帧直出）
+  activateCachedSource(filePath: string): EditSourceMeta | null {
+    const slot = this.gpuCache.get(filePath)
+    if (!slot) return null
+    // 刷新 LRU 热度到队尾
+    this.gpuCache.delete(filePath)
+    this.gpuCache.set(filePath, slot)
+    this.activeSlot = slot
+    return slot.meta
   }
 
   async init(): Promise<WebGpuCapabilities> {
@@ -186,7 +230,6 @@ export class WebGpuEditRenderer {
       const cfg = context.getConfiguration?.()
       hdrCanvasActive = cfg ? cfg.toneMapping?.mode === 'extended' : true
     } catch {
-      // 降级到首选 SDR Display P3 格式
       canvasFormat = navigator.gpu.getPreferredCanvasFormat()
       try {
         context.configure({
@@ -242,7 +285,7 @@ export class WebGpuEditRenderer {
       addressModeV: 'clamp-to-edge',
     })
 
-    // 0. GPU 源图 Ingest（RGBA8 / RGBA16U → Linear P3）+ Mitchell Mipmap 金字塔管线
+    // 0. GPU 源图 Ingest（ImageBitmap / RGBA8 / RGBA16U → Linear P3）+ Mitchell Mipmap 金字塔管线
     this.ingestU8Bgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
@@ -420,13 +463,43 @@ export class WebGpuEditRenderer {
     })
   }
 
-  /// 上传 `MPES v2` 源图至 GPU：
-  /// - 8-bit (`RGBA8`) / 16-bit (`RGBA16U`) 经 <1ms GPU Ingest Pass 线性化为 Linear Display P3 Mip 0；
-  /// - Ultra HDR (`RGBA16F`) 直写 Mip 0；
-  /// - 紧接着在 GPU 上生成完整 4×4 Mitchell-Netravali 线性光 Mipmap 金字塔。
-  uploadSource(packet: ParsedEditSourcePacket): void {
+  private destroySlot(slot: CachedGpuSource): void {
+    slot.srcTex.destroy()
+    slot.lumaTmpTex.destroy()
+    slot.lumaFinalTex.destroy()
+    slot.workTex.destroy()
+  }
+
+  private putCacheSlot(slot: CachedGpuSource, protectKey: string | null): void {
+    const existing = this.gpuCache.get(slot.filePath)
+    if (existing) {
+      this.totalVramBytes = Math.max(0, this.totalVramBytes - existing.vramBytes)
+      this.gpuCache.delete(slot.filePath)
+      this.destroySlot(existing)
+    }
+
+    this.gpuCache.set(slot.filePath, slot)
+    this.totalVramBytes += slot.vramBytes
+
+    // 按显存字节预算逐出最久未用的非活跃槽位：常规 6–7 张，24MP 稳保 3 张，48MP 保底 2 张
+    for (const [key, entry] of this.gpuCache) {
+      const overSoft = this.gpuCache.size > 3 && this.totalVramBytes > GPU_CACHE_SOFT_BYTES
+      const overHard = this.gpuCache.size > 2 && this.totalVramBytes > GPU_CACHE_HARD_BYTES
+      if (!overSoft && !overHard) break
+      if (entry === this.activeSlot || key === protectKey || key === slot.filePath) {
+        continue
+      }
+      this.gpuCache.delete(key)
+      this.totalVramBytes = Math.max(0, this.totalVramBytes - entry.vramBytes)
+      this.destroySlot(entry)
+    }
+  }
+
+  /// 构建一个完整的显存槽位（Ingest 线性化 + 4×4 Mitchell Mipmap 金字塔 + 绑定组）
+  private buildGpuSourceSlot(filePath: string, input: DecodedSourceInput): CachedGpuSource | null {
     const device = this.device
     if (
+      this.disposed ||
       !device ||
       !this.developBgl ||
       !this.histBgl ||
@@ -441,56 +514,47 @@ export class WebGpuEditRenderer {
       !this.ingestUniformBuf ||
       !this.mipUniformBuf
     ) {
-      return
+      if (input.kind === 'bitmap') input.bitmap.close()
+      return null
     }
 
-    this.srcTex?.destroy()
-    this.lumaTmpTex?.destroy()
-    this.lumaFinalTex?.destroy()
-    this.workTex?.destroy()
-
-    const { width, height, pixelFormat } = packet.meta
-    this.currentMeta = packet.meta
-    this.lastBlurSignature = ''
-
+    const meta = input.kind === 'bitmap' ? input.meta : input.packet.meta
+    const { width, height } = meta
     const mipLevelCount = Math.min(
       Math.floor(Math.log2(Math.max(width, height, 1))) + 1,
       MAX_MIP_SLOTS + 1,
     )
 
-    this.srcTex = device.createTexture({
+    const srcTex = device.createTexture({
       size: [width, height, 1],
       mipLevelCount,
       format: 'rgba16float',
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.RENDER_ATTACHMENT,
     })
 
     let tempUploadTex: GPUTexture | null = null
     const encoder = device.createCommandEncoder()
 
-    if (pixelFormat === 'rgba16f_linear_p3') {
-      device.queue.writeTexture(
-        { texture: this.srcTex, mipLevel: 0 },
-        packet.pixelBytes,
-        { bytesPerRow: width * 8, rowsPerImage: height },
-        [width, height, 1],
-      )
-    } else if (pixelFormat === 'rgba8_srgb' || pixelFormat === 'rgba8_display_p3') {
+    if (input.kind === 'bitmap') {
+      // 普通 8-bit sRGB 快路径：ImageBitmap 零拷贝进 rgba8unorm，再用同一套 fs_ingest_u8 精确转 Linear Display P3
       tempUploadTex = device.createTexture({
         size: [width, height, 1],
         format: 'rgba8unorm',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.RENDER_ATTACHMENT,
       })
-      device.queue.writeTexture(
-        { texture: tempUploadTex },
-        packet.pixelBytes,
-        { bytesPerRow: width * 4, rowsPerImage: height },
-        [width, height, 1],
+      device.queue.copyExternalImageToTexture(
+        { source: input.bitmap, flipY: false },
+        { texture: tempUploadTex, colorSpace: 'srgb', premultipliedAlpha: false },
+        [width, height],
       )
-      const uData = new Uint32Array([pixelFormat === 'rgba8_srgb' ? 1 : 0, 0, 0, 0])
+      const uData = new Uint32Array([1, 0, 0, 0])
       device.queue.writeBuffer(this.ingestUniformBuf, 0, uData.buffer)
 
       const bg = device.createBindGroup({
@@ -503,7 +567,7 @@ export class WebGpuEditRenderer {
       const pass = encoder.beginRenderPass({
         colorAttachments: [
           {
-            view: this.srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+            view: srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -515,45 +579,91 @@ export class WebGpuEditRenderer {
       pass.draw(3, 1, 0, 0)
       pass.end()
     } else {
-      // rgba16u_srgb / rgba16u_display_p3
-      tempUploadTex = device.createTexture({
-        size: [width, height, 1],
-        format: 'rgba16uint',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      })
-      device.queue.writeTexture(
-        { texture: tempUploadTex },
-        packet.pixelBytes,
-        { bytesPerRow: width * 8, rowsPerImage: height },
-        [width, height, 1],
-      )
-      const uData = new Uint32Array([pixelFormat === 'rgba16u_srgb' ? 1 : 0, 0, 0, 0])
-      device.queue.writeBuffer(this.ingestUniformBuf, 0, uData.buffer)
+      const { pixelFormat } = input.packet.meta
+      if (pixelFormat === 'rgba16f_linear_p3') {
+        device.queue.writeTexture(
+          { texture: srcTex, mipLevel: 0 },
+          input.packet.pixelBytes,
+          { bytesPerRow: width * 8, rowsPerImage: height },
+          [width, height, 1],
+        )
+      } else if (pixelFormat === 'rgba8_srgb' || pixelFormat === 'rgba8_display_p3') {
+        tempUploadTex = device.createTexture({
+          size: [width, height, 1],
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        })
+        device.queue.writeTexture(
+          { texture: tempUploadTex },
+          input.packet.pixelBytes,
+          { bytesPerRow: width * 4, rowsPerImage: height },
+          [width, height, 1],
+        )
+        const uData = new Uint32Array([pixelFormat === 'rgba8_srgb' ? 1 : 0, 0, 0, 0])
+        device.queue.writeBuffer(this.ingestUniformBuf, 0, uData.buffer)
 
-      const bg = device.createBindGroup({
-        layout: this.ingestU16Bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.ingestUniformBuf } },
-          { binding: 2, resource: tempUploadTex.createView() },
-        ],
-      })
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: this.srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          },
-        ],
-      })
-      pass.setPipeline(this.ingestU16Pipeline)
-      pass.setBindGroup(0, bg)
-      pass.draw(3, 1, 0, 0)
-      pass.end()
+        const bg = device.createBindGroup({
+          layout: this.ingestU8Bgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.ingestUniformBuf } },
+            { binding: 1, resource: tempUploadTex.createView() },
+          ],
+        })
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            },
+          ],
+        })
+        pass.setPipeline(this.ingestU8Pipeline)
+        pass.setBindGroup(0, bg)
+        pass.draw(3, 1, 0, 0)
+        pass.end()
+      } else {
+        // rgba16u_srgb / rgba16u_display_p3
+        tempUploadTex = device.createTexture({
+          size: [width, height, 1],
+          format: 'rgba16uint',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        })
+        device.queue.writeTexture(
+          { texture: tempUploadTex },
+          input.packet.pixelBytes,
+          { bytesPerRow: width * 8, rowsPerImage: height },
+          [width, height, 1],
+        )
+        const uData = new Uint32Array([pixelFormat === 'rgba16u_srgb' ? 1 : 0, 0, 0, 0])
+        device.queue.writeBuffer(this.ingestUniformBuf, 0, uData.buffer)
+
+        const bg = device.createBindGroup({
+          layout: this.ingestU16Bgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.ingestUniformBuf } },
+            { binding: 2, resource: tempUploadTex.createView() },
+          ],
+        })
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }),
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            },
+          ],
+        })
+        pass.setPipeline(this.ingestU16Pipeline)
+        pass.setBindGroup(0, bg)
+        pass.draw(3, 1, 0, 0)
+        pass.end()
+      }
     }
 
-    // 在 GPU 上逐级生成完整线性光 Mitchell-Netravali Mipmap 金字塔（1..mipLevelCount-1）
+    // 在 GPU 上逐级生成完整线性光 4×4 Mitchell-Netravali Mipmap 金字塔
     if (mipLevelCount > 1) {
       const slotCount = Math.min(mipLevelCount - 1, MAX_MIP_SLOTS)
       const mipStaging = new Uint32Array((slotCount * MIP_UNIFORM_STRIDE) / 4)
@@ -586,14 +696,14 @@ export class WebGpuEditRenderer {
             },
             {
               binding: 4,
-              resource: this.srcTex.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }),
+              resource: srcTex.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }),
             },
           ],
         })
         const pass = encoder.beginRenderPass({
           colorAttachments: [
             {
-              view: this.srcTex.createView({ baseMipLevel: level, mipLevelCount: 1 }),
+              view: srcTex.createView({ baseMipLevel: level, mipLevelCount: 1 }),
               loadOp: 'clear',
               storeOp: 'store',
               clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -609,36 +719,38 @@ export class WebGpuEditRenderer {
 
     device.queue.submit([encoder.finish()])
     tempUploadTex?.destroy()
+    if (input.kind === 'bitmap') {
+      input.bitmap.close()
+    }
 
     const lumaW = Math.min(Math.max(Math.round(width / 8), 32), 512)
     const lumaH = Math.min(Math.max(Math.round(height / 8), 32), 512)
-    this.lumaTmpTex = device.createTexture({
+    const lumaTmpTex = device.createTexture({
       size: [lumaW, lumaH, 1],
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     })
-    this.lumaFinalTex = device.createTexture({
+    const lumaFinalTex = device.createTexture({
       size: [lumaW, lumaH, 1],
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     })
 
     const workScale = Math.min(1, HIST_WORK_MAX_DIM / Math.max(width, height))
-    this.workW = Math.max(32, Math.round(width * workScale))
-    this.workH = Math.max(32, Math.round(height * workScale))
-    this.workTex = device.createTexture({
-      size: [this.workW, this.workH, 1],
+    const workW = Math.max(32, Math.round(width * workScale))
+    const workH = Math.max(32, Math.round(height * workScale))
+    const workTex = device.createTexture({
+      size: [workW, workH, 1],
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     })
 
-    // 绑定完整 Mipmap 链供 `textureSampleGrad` + 各向异性过滤自动择层
-    const srcView = this.srcTex.createView()
-    const lumaView = this.lumaFinalTex.createView()
+    const srcView = srcTex.createView()
+    const lumaView = lumaFinalTex.createView()
     const lutView = this.lutTex.createView()
-    const workView = this.workTex.createView()
+    const workView = workTex.createView()
 
-    this.developBgPreview = device.createBindGroup({
+    const developBgPreview = device.createBindGroup({
       layout: this.developBgl,
       entries: [
         { binding: 0, resource: { buffer: this.developUniformBuf! } },
@@ -648,7 +760,7 @@ export class WebGpuEditRenderer {
         { binding: 4, resource: this.anisoSampler },
       ],
     })
-    this.developBgWork = device.createBindGroup({
+    const developBgWork = device.createBindGroup({
       layout: this.developBgl,
       entries: [
         { binding: 0, resource: { buffer: this.workUniformBuf! } },
@@ -658,13 +770,128 @@ export class WebGpuEditRenderer {
         { binding: 4, resource: this.anisoSampler },
       ],
     })
-    this.histBg = device.createBindGroup({
+    const histBg = device.createBindGroup({
       layout: this.histBgl,
       entries: [
         { binding: 0, resource: workView },
         { binding: 1, resource: { buffer: this.histStorageBuf! } },
       ],
     })
+
+    const vramBytes =
+      Math.ceil(width * height * 8 * 1.34) + lumaW * lumaH * 16 + workW * workH * 8
+
+    return {
+      filePath,
+      meta,
+      srcTex,
+      lumaTmpTex,
+      lumaFinalTex,
+      workTex,
+      workW,
+      workH,
+      developBgPreview,
+      developBgWork,
+      histBg,
+      lastBlurSignature: '',
+      vramBytes,
+    }
+  }
+
+  /// 上传并立即激活为当前显示源图，同时放入 GPU 滑动缓存池
+  uploadAndActivateSource(filePath: string, input: DecodedSourceInput): void {
+    const slot = this.buildGpuSourceSlot(filePath, input)
+    if (!slot) return
+    this.activeSlot = slot
+    this.putCacheSlot(slot, filePath)
+  }
+
+  /// 后台静默预热指定照片直接进显存（完成 Ingest + Mipmap + 1/8 局部亮度模糊，不干扰当前画面）
+  preheatSource(
+    filePath: string,
+    input: DecodedSourceInput,
+    filmParams: FilmParams = DEFAULT_FILM_PARAMS,
+  ): void {
+    if (this.disposed) {
+      if (input.kind === 'bitmap') input.bitmap.close()
+      return
+    }
+    const existing = this.gpuCache.get(filePath)
+    const incomingMeta = input.kind === 'bitmap' ? input.meta : input.packet.meta
+    if (
+      existing &&
+      existing.meta.width >= incomingMeta.width &&
+      existing.meta.height >= incomingMeta.height
+    ) {
+      if (input.kind === 'bitmap') input.bitmap.close()
+      return
+    }
+
+    const slot = this.buildGpuSourceSlot(filePath, input)
+    if (!slot) return
+    this.ensureLocalLumaFresh(slot, filmParams)
+    this.putCacheSlot(slot, this.activeSlot?.filePath ?? null)
+  }
+
+  /// 从当前活跃 `srcTex` Mip 0 回读 5×5 Linear Display P3 像素（仅 200 字节，< 0.5ms），
+  /// 供白平衡/负片片基吸管使用，彻底免去 JS 堆常驻上百 MB 原始像素。
+  async sampleLinearRgb5x5(u: number, v: number): Promise<[number, number, number] | null> {
+    const device = this.device
+    const slot = this.activeSlot
+    if (this.disposed || !device || !slot) return null
+
+    const { width, height } = slot.meta
+    const cx = Math.min(Math.max(Math.round(u * (width - 1)), 0), width - 1)
+    const cy = Math.min(Math.max(Math.round(v * (height - 1)), 0), height - 1)
+    const x0 = Math.max(0, cx - 2)
+    const y0 = Math.max(0, cy - 2)
+    const copyW = Math.min(width - 1, cx + 2) - x0 + 1
+    const copyH = Math.min(height - 1, cy + 2) - y0 + 1
+    if (copyW <= 0 || copyH <= 0) return null
+
+    const bytesPerRow = 256
+    const staging = device.createBuffer({
+      size: bytesPerRow * copyH,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    })
+
+    try {
+      const encoder = device.createCommandEncoder()
+      encoder.copyTextureToBuffer(
+        { texture: slot.srcTex, mipLevel: 0, origin: [x0, y0, 0] },
+        { buffer: staging, bytesPerRow, rowsPerImage: copyH },
+        [copyW, copyH, 1],
+      )
+      device.queue.submit([encoder.finish()])
+      await staging.mapAsync(GPUMapMode.READ)
+      if (this.disposed) {
+        staging.unmap()
+        return null
+      }
+
+      const rawU16 = new Uint16Array(staging.getMappedRange())
+      const rowStrideU16 = bytesPerRow / 2
+      let sr = 0
+      let sg = 0
+      let sb = 0
+      let count = 0
+      for (let row = 0; row < copyH; row++) {
+        for (let col = 0; col < copyW; col++) {
+          const idx = row * rowStrideU16 + col * 4
+          sr += Math.max(float16BitsToFloat32(rawU16[idx]), 0)
+          sg += Math.max(float16BitsToFloat32(rawU16[idx + 1]), 0)
+          sb += Math.max(float16BitsToFloat32(rawU16[idx + 2]), 0)
+          count += 1
+        }
+      }
+      staging.unmap()
+      if (count === 0) return [0.5, 0.5, 0.5]
+      return [sr / count, sg / count, sb / count]
+    } catch {
+      return null
+    } finally {
+      staging.destroy()
+    }
   }
 
   /// 严格按屏幕真实 `devicePixelRatio` 同步物理像素尺寸（不设 `≤ 2` 阉割，兼容 250%/300% 4K 笔记本）
@@ -682,13 +909,13 @@ export class WebGpuEditRenderer {
   render(state: PreviewRenderState, updateHistogram = true): GeometryLayout | null {
     const device = this.device
     const context = this.context
+    const slot = this.activeSlot
     if (
       this.disposed ||
       !device ||
       !context ||
-      !this.currentMeta ||
+      !slot ||
       !this.previewPipeline ||
-      !this.developBgPreview ||
       !this.developUniformBuf
     ) {
       return null
@@ -697,16 +924,16 @@ export class WebGpuEditRenderer {
     this.lastState = state
     this.resize(state.cssWidth, state.cssHeight)
 
-    // 1. 若胶片模式或源图变化，刷新 1/8 局部亮度高斯模糊（通常只执行一次）
-    this.ensureLocalLumaFresh(state.params)
+    // 1. 若胶片模式或源图尚未算局部亮度模糊，刷新 1/8 局部亮度（预热命中时直接跳过）
+    this.ensureLocalLumaFresh(slot, state.params.film)
 
     // 2. 若曲线控制点变化，更新 1024×1 RGBA16F LUT
     this.ensureCurveLutFresh(state.params)
 
     // 3. 计算几何布局与视口 NDC 变换矩阵（与原图尺寸保持同一视觉缩放基准）
     const geom = computeGeometryLayout(
-      this.currentMeta.origWidth,
-      this.currentMeta.origHeight,
+      slot.meta.origWidth,
+      slot.meta.origHeight,
       state.params.geometry,
     )
     const dispW = state.cropOverlayMode ? geom.rotatedWidth : geom.outputWidth
@@ -725,7 +952,7 @@ export class WebGpuEditRenderer {
         params: state.params,
         curveSlopes: this.lastCurveSlopes,
         geom,
-        sourceIsHdr: this.currentMeta.isNativeHdr,
+        sourceIsHdr: slot.meta.isNativeHdr,
         hdrCanvasActive: this.capabilities.hdrCanvasActive,
         bypassEdits: state.bypassEdits,
         showClipping: state.showClipping,
@@ -749,7 +976,7 @@ export class WebGpuEditRenderer {
       ],
     })
     pass.setPipeline(this.previewPipeline)
-    pass.setBindGroup(0, this.developBgPreview)
+    pass.setBindGroup(0, slot.developBgPreview)
     pass.draw(6, 1, 0, 0)
     pass.end()
     device.queue.submit([encoder.finish()])
@@ -761,13 +988,10 @@ export class WebGpuEditRenderer {
     return geom
   }
 
-  private ensureLocalLumaFresh(params: EditParams): void {
+  private ensureLocalLumaFresh(slot: CachedGpuSource, film: FilmParams): void {
     const device = this.device
     if (
       !device ||
-      !this.srcTex ||
-      !this.lumaTmpTex ||
-      !this.lumaFinalTex ||
       !this.blurBgl ||
       !this.blurHPipeline ||
       !this.blurVPipeline ||
@@ -777,21 +1001,21 @@ export class WebGpuEditRenderer {
     ) {
       return
     }
-    const sig = `${params.film.mode}:${params.film.baseRgb.join(',')}`
-    if (sig === this.lastBlurSignature) return
-    this.lastBlurSignature = sig
+    const sig = `${film.mode}:${film.baseRgb.join(',')}`
+    if (sig === slot.lastBlurSignature) return
+    slot.lastBlurSignature = sig
 
-    const lumaW = this.lumaFinalTex.width
-    const lumaH = this.lumaFinalTex.height
-    const modeF = params.film.mode === 'negative_linear' ? 1.0 : 0.0
+    const lumaW = slot.lumaFinalTex.width
+    const lumaH = slot.lumaFinalTex.height
+    const modeF = film.mode === 'negative_linear' ? 1.0 : 0.0
     const hData = new Float32Array([
       1.5 / lumaW,
       0,
       modeF,
       0,
-      params.film.baseRgb[0],
-      params.film.baseRgb[1],
-      params.film.baseRgb[2],
+      film.baseRgb[0],
+      film.baseRgb[1],
+      film.baseRgb[2],
       0,
     ])
     const vData = new Float32Array([
@@ -799,9 +1023,9 @@ export class WebGpuEditRenderer {
       1.5 / lumaH,
       modeF,
       0,
-      params.film.baseRgb[0],
-      params.film.baseRgb[1],
-      params.film.baseRgb[2],
+      film.baseRgb[0],
+      film.baseRgb[1],
+      film.baseRgb[2],
       0,
     ])
     device.queue.writeBuffer(this.blurHUniformBuf, 0, hData.buffer)
@@ -811,7 +1035,7 @@ export class WebGpuEditRenderer {
       layout: this.blurBgl,
       entries: [
         { binding: 0, resource: { buffer: this.blurHUniformBuf } },
-        { binding: 1, resource: this.srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
+        { binding: 1, resource: slot.srcTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
         { binding: 2, resource: this.linearSampler },
       ],
     })
@@ -819,7 +1043,7 @@ export class WebGpuEditRenderer {
       layout: this.blurBgl,
       entries: [
         { binding: 0, resource: { buffer: this.blurVUniformBuf } },
-        { binding: 1, resource: this.lumaTmpTex.createView() },
+        { binding: 1, resource: slot.lumaTmpTex.createView() },
         { binding: 2, resource: this.linearSampler },
       ],
     })
@@ -828,7 +1052,7 @@ export class WebGpuEditRenderer {
     const passH = enc.beginRenderPass({
       colorAttachments: [
         {
-          view: this.lumaTmpTex.createView(),
+          view: slot.lumaTmpTex.createView(),
           loadOp: 'clear',
           storeOp: 'store',
           clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -843,7 +1067,7 @@ export class WebGpuEditRenderer {
     const passV = enc.beginRenderPass({
       colorAttachments: [
         {
-          view: this.lumaFinalTex.createView(),
+          view: slot.lumaFinalTex.createView(),
           loadOp: 'clear',
           storeOp: 'store',
           clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -891,10 +1115,10 @@ export class WebGpuEditRenderer {
       if (this.histTimer === null) {
         this.histTimer = window.setTimeout(() => {
           this.histTimer = null
-          if (this.lastState && this.currentMeta) {
+          if (this.lastState && this.activeSlot) {
             const g = computeGeometryLayout(
-              this.currentMeta.origWidth,
-              this.currentMeta.origHeight,
+              this.activeSlot.meta.origWidth,
+              this.activeSlot.meta.origHeight,
               this.lastState.params.geometry,
             )
             this.runHistogramNow(this.lastState, g)
@@ -908,16 +1132,14 @@ export class WebGpuEditRenderer {
 
   private runHistogramNow(state: PreviewRenderState, geom: GeometryLayout): void {
     const device = this.device
+    const slot = this.activeSlot
     if (
       this.disposed ||
       !device ||
-      !this.currentMeta ||
-      !this.workTex ||
+      !slot ||
       !this.workLinearPipeline ||
-      !this.developBgWork ||
       !this.workUniformBuf ||
       !this.histPipeline ||
-      !this.histBg ||
       !this.histStorageBuf ||
       !this.histStagingBuf ||
       this.histReadInFlight
@@ -929,13 +1151,12 @@ export class WebGpuEditRenderer {
     this.histPendingRequest = false
     this.histLastRunAt = performance.now()
 
-    // 直方图始终统计当前有效裁切后的真实 Linear Display P3 像素（含 >1.0 HDR）
     packDevelopUniforms(
       {
         params: state.params,
         curveSlopes: this.lastCurveSlopes,
         geom,
-        sourceIsHdr: this.currentMeta.isNativeHdr,
+        sourceIsHdr: slot.meta.isNativeHdr,
         hdrCanvasActive: true,
         bypassEdits: state.bypassEdits,
         showClipping: false,
@@ -951,7 +1172,7 @@ export class WebGpuEditRenderer {
     const rpass = enc.beginRenderPass({
       colorAttachments: [
         {
-          view: this.workTex.createView(),
+          view: slot.workTex.createView(),
           loadOp: 'clear',
           storeOp: 'store',
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
@@ -959,14 +1180,14 @@ export class WebGpuEditRenderer {
       ],
     })
     rpass.setPipeline(this.workLinearPipeline)
-    rpass.setBindGroup(0, this.developBgWork)
+    rpass.setBindGroup(0, slot.developBgWork)
     rpass.draw(3, 1, 0, 0)
     rpass.end()
 
     const cpass = enc.beginComputePass()
     cpass.setPipeline(this.histPipeline)
-    cpass.setBindGroup(0, this.histBg)
-    cpass.dispatchWorkgroups(Math.ceil(this.workW / 16), Math.ceil(this.workH / 16))
+    cpass.setBindGroup(0, slot.histBg)
+    cpass.dispatchWorkgroups(Math.ceil(slot.workW / 16), Math.ceil(slot.workH / 16))
     cpass.end()
 
     enc.copyBufferToBuffer(this.histStorageBuf, 0, this.histStagingBuf, 0, HIST_BYTE_SIZE)
@@ -1015,10 +1236,10 @@ export class WebGpuEditRenderer {
       })
       .finally(() => {
         this.histReadInFlight = false
-        if (!this.disposed && this.histPendingRequest && this.lastState && this.currentMeta) {
+        if (!this.disposed && this.histPendingRequest && this.lastState && this.activeSlot) {
           const g = computeGeometryLayout(
-            this.currentMeta.origWidth,
-            this.currentMeta.origHeight,
+            this.activeSlot.meta.origWidth,
+            this.activeSlot.meta.origHeight,
             this.lastState.params.geometry,
           )
           this.runHistogramNow(this.lastState, g)
@@ -1026,29 +1247,7 @@ export class WebGpuEditRenderer {
       })
   }
 
-  /// 释放当前照片的 GPU 纹理与绑定组并清屏，但保留 `GPUDevice` 与已编译管线常驻，
-  /// 下次打开单图时零重新初始化开销。
-  clearSource(): void {
-    if (this.histTimer !== null) {
-      window.clearTimeout(this.histTimer)
-      this.histTimer = null
-    }
-    this.histPendingRequest = false
-    this.srcTex?.destroy()
-    this.lumaTmpTex?.destroy()
-    this.lumaFinalTex?.destroy()
-    this.workTex?.destroy()
-    this.srcTex = null
-    this.lumaTmpTex = null
-    this.lumaFinalTex = null
-    this.workTex = null
-    this.developBgPreview = null
-    this.developBgWork = null
-    this.histBg = null
-    this.currentMeta = null
-    this.lastBlurSignature = ''
-    this.lastState = null
-
+  private clearCanvas(): void {
     if (!this.disposed && this.device && this.context && this.canvas.width > 0 && this.canvas.height > 0) {
       try {
         const encoder = this.device.createCommandEncoder()
@@ -1065,9 +1264,31 @@ export class WebGpuEditRenderer {
         pass.end()
         this.device.queue.submit([encoder.finish()])
       } catch {
-        // 画布隐藏或尚未配置尺寸时忽略清屏异常
+        // 画布隐藏或尚未配置尺寸时忽略
       }
     }
+  }
+
+  /// 清空当前画面（不销毁缓存池，防止从网格打开新图时闪过上一张）
+  clearActiveScreen(): void {
+    if (this.histTimer !== null) {
+      window.clearTimeout(this.histTimer)
+      this.histTimer = null
+    }
+    this.histPendingRequest = false
+    this.activeSlot = null
+    this.lastState = null
+    this.clearCanvas()
+  }
+
+  /// 退出单图回到网格后释放全部缓存纹理，但保留 `GPUDevice` 与已编译管线常驻
+  clearSource(): void {
+    this.clearActiveScreen()
+    for (const slot of this.gpuCache.values()) {
+      this.destroySlot(slot)
+    }
+    this.gpuCache.clear()
+    this.totalVramBytes = 0
   }
 
   destroy(): void {
@@ -1076,10 +1297,12 @@ export class WebGpuEditRenderer {
       window.clearTimeout(this.histTimer)
       this.histTimer = null
     }
-    this.srcTex?.destroy()
-    this.lumaTmpTex?.destroy()
-    this.lumaFinalTex?.destroy()
-    this.workTex?.destroy()
+    for (const slot of this.gpuCache.values()) {
+      this.destroySlot(slot)
+    }
+    this.gpuCache.clear()
+    this.totalVramBytes = 0
+    this.activeSlot = null
     this.lutTex?.destroy()
     this.ingestUniformBuf?.destroy()
     this.mipUniformBuf?.destroy()

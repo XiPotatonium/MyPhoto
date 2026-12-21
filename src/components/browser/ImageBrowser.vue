@@ -1334,7 +1334,40 @@ function getAdjacentPhotoUrls(activeFilePath: string | null): string[] {
   return result
 }
 
-/// 返回当前选中项相邻下一张图片的主文件路径（供编辑态单槽后台预热）。
+/// 返回单图态按优先级排序的相邻预热文件路径：下一张 (+1) → 上一张 (-1) → 同组其他格式（供 GPU 显存滑动池预热）。
+function getAdjacentPhotoPaths(activeFilePath: string | null): string[] {
+  const idx = selectedIndex.value
+  if (idx < 0) return []
+  const result: string[] = []
+  const pushUnique = (p: string | null | undefined) => {
+    if (!p || p === activeFilePath || result.includes(p)) return
+    result.push(p)
+  }
+
+  for (const step of [1, -1]) {
+    let probe = idx + step
+    while (probe >= 0 && probe < entries.value.length) {
+      const entry = entries.value[probe]
+      if (entry.kind === 'image') {
+        const ordered = getOrderedGroupPaths(entry.image)
+        pushUnique(entry.image.jpgPath || ordered[0] || entry.image.rawPath || null)
+        break
+      }
+      probe += step
+    }
+  }
+
+  const cur = entries.value[idx]
+  if (cur?.kind === 'image') {
+    for (const p of getOrderedGroupPaths(cur.image)) {
+      pushUnique(p)
+    }
+  }
+
+  return result.slice(0, 3)
+}
+
+/// 返回当前选中项相邻下一张图片的主文件路径（供兼容调用）。
 function getNextPhotoPath(): string | null {
   const idx = selectedIndex.value
   if (idx < 0) return null
@@ -1364,6 +1397,7 @@ defineExpose({
   selectedIndices,
   selectedImages,
   getAdjacentPhotoUrls,
+  getAdjacentPhotoPaths,
   getNextPhotoPath,
   images,
   updateImageRating,

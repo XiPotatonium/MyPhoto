@@ -118,9 +118,20 @@ async fn handle_editsrc_request(uri_path: &str, query: Option<&str>) -> Response
     let max_dim = query
         .and_then(|q| parse_query_u32(q, "max"))
         .unwrap_or(DEFAULT_EDIT_PREVIEW_MAX_DIM);
+    let allow_compressed = query
+        .and_then(|q| parse_query_u32(q, "fast"))
+        .map(|v| v != 0)
+        .unwrap_or(false);
 
-    match edit_source_service::load_edit_preview_packet(&path, max_dim).await {
-        Ok(bytes) => Response::builder()
+    match edit_source_service::load_edit_source_payload(&path, max_dim, allow_compressed).await {
+        Ok(edit_source_service::EditSourcePayload::Compressed { bytes, mime }) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(bytes)
+            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error")),
+        Ok(edit_source_service::EditSourcePayload::Mpes(bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CACHE_CONTROL, "no-store")
