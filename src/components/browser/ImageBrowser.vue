@@ -2,8 +2,17 @@
 import { ref, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { FileEdit, FolderOpen, Image, RefreshCw, Sparkles, Trash2 } from 'lucide-vue-next'
-import type { ImageGroup, SortField, SortOrder, ExifBatchEvent } from '../../types/image'
+import {
+  ChevronDown,
+  ChevronRight,
+  FileEdit,
+  FolderOpen,
+  Image,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+} from 'lucide-vue-next'
+import type { GroupByMode, ImageGroup, SortField, SortOrder, ExifBatchEvent } from '../../types/image'
 import type { ExifWriteRequest, ExifWriteResult } from '../../types/exif'
 import type { HdrConvertResult, HdrPlan } from '../../types/hdr'
 import type {
@@ -13,16 +22,28 @@ import type {
 } from '../../types/folder'
 import { folderKey } from '../../types/folder'
 import { buildPhotoUrl, buildThumbnailUrl } from '../../utils/mediaUrl'
+import { addSecondsToExifDateTime } from '../../utils/dateTime'
+import {
+  FOCAL_BUCKETS,
+  type FocalBucketId,
+  extractDateKey,
+  formatDateGroupLabel,
+  resolveFocalLength,
+} from '../../utils/focalLength'
 import ImageThumbnail from './ImageThumbnail.vue'
 import FolderThumbnail from './FolderThumbnail.vue'
 import ContextMenu from '../common/ContextMenu.vue'
-import ExifDialog from '../common/ExifDialog.vue'
+import ExifDialog, { type ExifDialogSubmitOptions } from '../common/ExifDialog.vue'
 import HdrConvertDialog from '../common/HdrConvertDialog.vue'
 import { useContextMenu, type MenuItemDef } from '../../composables/useContextMenu'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import { formatExtLabel, getOrderedGroupPaths, useAppState } from '../../stores/appState'
+import { useGearStore } from '../../stores/gearStore'
+import { buildDirectSnapshot, useFolderStatsCache } from '../../stores/folderStatsCache'
 
 const appState = useAppState()
+const gearStore = useGearStore()
+const folderStatsCache = useFolderStatsCache()
 
 /// 复用自然序 Collator（支持 IMG_2 排在 IMG_10 之前，且比循环内 localeCompare 快一个数量级）
 const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
@@ -91,9 +112,11 @@ const props = withDefaults(defineProps<{
   selectedFolder: string | null
   sortField: SortField
   sortOrder: SortOrder
+  groupBy?: GroupByMode
   mode?: 'grid' | 'strip'
   activeFilePath?: string | null
 }>(), {
+  groupBy: 'none',
   mode: 'grid',
   activeFilePath: null,
 })
@@ -101,6 +124,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   'image-selected': [image: ImageGroup]
   'file-selected': [image: ImageGroup, filePath: string]
+  'selection-cleared': []
   'image-dblclick': [image: ImageGroup]
   // 双击文件夹 / 点击面包屑：由 App 切换当前目录
   'folder-open': [path: string]
@@ -177,19 +201,23 @@ const sortedFolders = computed(() => {
   return list
 })
 
-// 网格 / strip 共用的统一条目序列。所有选中、导航、框选索引均基于它。
-const entries = computed<BrowserEntry[]>(() => [
-  ...sortedFolders.value.map(folder => ({
-    kind: 'folder' as const,
-    key: folderKey(folder.path),
-    folder,
-  })),
-  ...images.value.map(image => ({
-    kind: 'image' as const,
-    key: image.baseName,
-    image,
-  })),
-])
+// 已折叠的分组键集合（切换文件夹或分组方式时清空）
+const collapsedGroups = ref<Set<string>>(new Set())
+// 从焦段统计卡片跳转定位时，对目标分组头施以短暂高亮脉冲
+const highlightedGroupKey = ref<string | null>(null)
+let highlightTimer: number | null = null
+
+function toggleGroupCollapsed(groupKey: string) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(groupKey)) next.delete(groupKey)
+  else next.add(groupKey)
+  collapsedGroups.value = next
+}
+
+watch([() => props.selectedFolder, () => props.groupBy], () => {
+  collapsedGroups.value = new Set()
+  highlightedGroupKey.value = null
+})
 
 /* ------------------------------------------------------------------
    0.3.2 弹性网格：图标边长随窗口宽度连续变化，任意宽度下满行都紧贴两侧
@@ -210,6 +238,9 @@ const entries = computed<BrowserEntry[]>(() => [
    ------------------------------------------------------------------ */
 const GRID_GAP = 14
 const GRID_PADDING = 16
+const SCROLLER_TOP_MARGIN = 12
+const GROUP_HEADER_HEIGHT_FIRST = 38
+const GROUP_HEADER_HEIGHT = 48
 const GRID_CHROME = 8
 const GRID_SIZE_MAX = 256
 const GRID_SIZE_MIN = 160
@@ -242,6 +273,11 @@ const gridMetrics = computed(() => {
 
 // 每行显示的条目数（行分组、键盘导航、框选定位都基于它）
 const itemsPerRow = computed(() => gridMetrics.value.columns)
+
+// 计算普通缩略图行高度：stageHeight + 4(top) + 8(label gap) + 18(label) + 4(bottom) + GRID_GAP(row margin)
+const rowHeight = computed(() => {
+  return gridMetrics.value.stageHeight + 34 + GRID_GAP
+})
 
 // grid 行用等宽列均分：即使测量有亚像素误差或出现垂直滚动条，
 // 列宽也会自动吸收误差，不会在右侧空出一整列。
@@ -279,18 +315,281 @@ function toCell(entry: BrowserEntry, globalIndex: number): GridCell {
   }
 }
 
-// 将混合条目分组成行（grid 模式）
-const imageRows = computed(() => {
-  const rows: Array<{ index: number; cells: GridCell[] }> = []
-  for (let i = 0; i < entries.value.length; i += itemsPerRow.value) {
-    rows.push({
-      index: i,
-      cells: entries.value
-        .slice(i, i + itemsPerRow.value)
-        .map((entry, offset) => toCell(entry, i + offset)),
+interface GridHeaderRow {
+  id: string
+  type: 'header'
+  groupKey: string
+  title: string
+  subtitle: string | null
+  count: number
+  unit: string
+  collapsed: boolean
+  isFirst: boolean
+  size: number
+  topOffset: number
+}
+
+interface GridCellsRow {
+  id: string
+  type: 'cells'
+  groupKey: string
+  cells: GridCell[]
+  size: number
+  topOffset: number
+}
+
+type GridRowItem = GridHeaderRow | GridCellsRow
+
+interface BrowserSection {
+  key: string
+  title: string
+  subtitle: string | null
+  unit: string
+  items: BrowserEntry[]
+}
+
+// 统一计算有序条目序列与虚拟滚动变高行列表（保证 grid / strip / 框选 / 键盘导航完全一致）
+const groupedLayout = computed(() => {
+  const cols = itemsPerRow.value
+  const cellRowSize = rowHeight.value
+  const entriesList: BrowserEntry[] = []
+  const rows: GridRowItem[] = []
+  const entryToRowIndex = new Map<number, number>()
+  const headerRowByGroupKey = new Map<string, number>()
+  const collapsedEntrySet = new Set<number>()
+
+  if (props.groupBy === 'none') {
+    for (const folder of sortedFolders.value) {
+      entriesList.push({ kind: 'folder', key: folderKey(folder.path), folder })
+    }
+    for (const image of images.value) {
+      entriesList.push({ kind: 'image', key: image.baseName, image })
+    }
+
+    let y = 0
+    for (let i = 0; i < entriesList.length; i += cols) {
+      const rowIdx = rows.length
+      const cells = entriesList
+        .slice(i, i + cols)
+        .map((entry, offset) => {
+          const gIdx = i + offset
+          entryToRowIndex.set(gIdx, rowIdx)
+          return toCell(entry, gIdx)
+        })
+      rows.push({
+        id: `flat-${i}`,
+        type: 'cells',
+        groupKey: '__flat__',
+        cells,
+        size: cellRowSize,
+        topOffset: y,
+      })
+      y += cellRowSize
+    }
+
+    return {
+      entries: entriesList,
+      gridRows: rows,
+      entryToRowIndex,
+      headerRowByGroupKey,
+      collapsedEntrySet,
+    }
+  }
+
+  // 分组模式（参考 Windows 资源管理器 / macOS Finder：子文件夹独立置顶，照片按日期或焦段分节）
+  const sections: BrowserSection[] = []
+
+  if (sortedFolders.value.length > 0) {
+    sections.push({
+      key: '__folders__',
+      title: '文件夹',
+      subtitle: null,
+      unit: '个',
+      items: sortedFolders.value.map(folder => ({
+        kind: 'folder' as const,
+        key: folderKey(folder.path),
+        folder,
+      })),
     })
   }
-  return rows
+
+  if (images.value.length > 0) {
+    const exifReady = !appState.state.exifLoading
+
+    if (props.groupBy === 'date') {
+      const dateMap = new Map<string, BrowserEntry[]>()
+      for (const image of images.value) {
+        const dateKey =
+          extractDateKey(exifReady ? image.exifInfo?.datetime : null, image.fileCreatedTime) ??
+          '__unknown_date__'
+        const bucket = dateMap.get(dateKey)
+        const entry: BrowserEntry = { kind: 'image', key: image.baseName, image }
+        if (bucket) bucket.push(entry)
+        else dateMap.set(dateKey, [entry])
+      }
+
+      const dateKeys = Array.from(dateMap.keys()).sort((a, b) => {
+        if (a === '__unknown_date__') return 1
+        if (b === '__unknown_date__') return -1
+        // 显式按拍摄时间升序时从旧到新，其余情况最新日期优先（贴合相册浏览直觉）
+        const asc = props.sortField === 'date' && props.sortOrder === 'asc'
+        return asc ? a.localeCompare(b) : b.localeCompare(a)
+      })
+
+      for (const dk of dateKeys) {
+        const list = dateMap.get(dk) ?? []
+        sections.push({
+          key: `date:${dk}`,
+          title: dk === '__unknown_date__' ? '未知日期' : formatDateGroupLabel(dk),
+          subtitle: null,
+          unit: '张',
+          items: list,
+        })
+      }
+    } else if (props.groupBy === 'focal') {
+      if (!exifReady) {
+        sections.push({
+          key: '__focal_loading__',
+          title: '正在索引 EXIF 焦段…',
+          subtitle: null,
+          unit: '张',
+          items: images.value.map(image => ({
+            kind: 'image' as const,
+            key: image.baseName,
+            image,
+          })),
+        })
+      } else {
+        const focalMap = new Map<FocalBucketId, BrowserEntry[]>()
+        const userMap = gearStore.state.cameraCropMap
+        for (const image of images.value) {
+          const resolved = resolveFocalLength(image.exifInfo, userMap)
+          const entry: BrowserEntry = { kind: 'image', key: image.baseName, image }
+          const bucket = focalMap.get(resolved.bucketId)
+          if (bucket) bucket.push(entry)
+          else focalMap.set(resolved.bucketId, [entry])
+        }
+
+        for (const def of FOCAL_BUCKETS) {
+          const list = focalMap.get(def.id)
+          if (!list || list.length === 0) continue
+          sections.push({
+            key: def.id,
+            title: def.label,
+            subtitle: def.rangeHint,
+            unit: '张',
+            items: list,
+          })
+        }
+      }
+    }
+  }
+
+  let y = 0
+  sections.forEach((section, sIdx) => {
+    const isFirst = sIdx === 0
+    const collapsed = collapsedGroups.value.has(section.key)
+    const headerSize = isFirst ? GROUP_HEADER_HEIGHT_FIRST : GROUP_HEADER_HEIGHT
+    const headerRowIdx = rows.length
+    headerRowByGroupKey.set(section.key, headerRowIdx)
+    rows.push({
+      id: `hdr:${section.key}`,
+      type: 'header',
+      groupKey: section.key,
+      title: section.title,
+      subtitle: section.subtitle,
+      count: section.items.length,
+      unit: section.unit,
+      collapsed,
+      isFirst,
+      size: headerSize,
+      topOffset: y,
+    })
+    y += headerSize
+
+    const startGlobal = entriesList.length
+    for (const item of section.items) {
+      entriesList.push(item)
+    }
+
+    if (collapsed) {
+      for (let i = 0; i < section.items.length; i++) {
+        collapsedEntrySet.add(startGlobal + i)
+      }
+      return
+    }
+
+    for (let i = 0; i < section.items.length; i += cols) {
+      const rowIdx = rows.length
+      const cells = section.items.slice(i, i + cols).map((entry, offset) => {
+        const gIdx = startGlobal + i + offset
+        entryToRowIndex.set(gIdx, rowIdx)
+        return toCell(entry, gIdx)
+      })
+      rows.push({
+        id: `row:${section.key}:${i}`,
+        type: 'cells',
+        groupKey: section.key,
+        cells,
+        size: cellRowSize,
+        topOffset: y,
+      })
+      y += cellRowSize
+    }
+  })
+
+  return {
+    entries: entriesList,
+    gridRows: rows,
+    entryToRowIndex,
+    headerRowByGroupKey,
+    collapsedEntrySet,
+  }
+})
+
+// 网格 / strip 共用的统一条目序列。所有选中、导航、框选索引均基于它。
+const entries = computed<BrowserEntry[]>(() => groupedLayout.value.entries)
+const gridRows = computed<GridRowItem[]>(() => groupedLayout.value.gridRows)
+
+// 切换排序 / 分组 / EXIF 索引完成 / 自定义画幅后，按 baseName 自动重映射选中索引，保持所选照片不漂移
+watch(entries, (newEntries, oldEntries) => {
+  if (!oldEntries || oldEntries.length === 0 || selectedIndices.value.size === 0) return
+  if (loading.value) return
+
+  const prevSelectedNames = new Set<string>()
+  for (const idx of selectedIndices.value) {
+    const e = oldEntries[idx]
+    if (e?.kind === 'image') prevSelectedNames.add(e.image.baseName)
+  }
+  const prevFocusedEntry = selectedIndex.value >= 0 ? oldEntries[selectedIndex.value] : null
+  const prevFocusedName = prevFocusedEntry?.kind === 'image' ? prevFocusedEntry.image.baseName : null
+
+  if (prevSelectedNames.size === 0) return
+
+  const nameToNewIdx = new Map<string, number>()
+  newEntries.forEach((entry, idx) => {
+    if (entry.kind === 'image') nameToNewIdx.set(entry.image.baseName, idx)
+  })
+
+  const nextSelected = new Set<number>()
+  for (const name of prevSelectedNames) {
+    const mapped = nameToNewIdx.get(name)
+    if (mapped !== undefined) nextSelected.add(mapped)
+  }
+
+  selectedIndices.value = nextSelected
+  if (prevFocusedName && nameToNewIdx.has(prevFocusedName)) {
+    const mapped = nameToNewIdx.get(prevFocusedName)!
+    selectedIndex.value = mapped
+    lastAnchorIndex.value = mapped
+  } else if (nextSelected.size > 0) {
+    const first = Math.min(...nextSelected)
+    selectedIndex.value = first
+    lastAnchorIndex.value = first
+  } else {
+    selectedIndex.value = -1
+    lastAnchorIndex.value = -1
+  }
 })
 
 interface StripCell {
@@ -404,11 +703,6 @@ function onStripItemClick(item: StripCell, e: MouseEvent) {
   nextTick(() => ensureIndexVisible(item.globalIndex))
 }
 
-// 计算行高度：stageHeight + 4(top) + 8(label gap) + 18(label) + 4(bottom) + GRID_GAP(row margin)
-const rowHeight = computed(() => {
-  return gridMetrics.value.stageHeight + 34 + GRID_GAP
-})
-
 // Strip 模式下单个缩略图的精确水平步距（与 ImageThumbnail / FolderThumbnail 的 98px 对齐）
 const stripItemWidth = 98
 
@@ -418,6 +712,26 @@ watch(
   ([folderCount, imageCount, selectedCount]) => {
     appState.setDirectoryStats({ folderCount, imageCount, selectedCount })
   },
+  { immediate: true },
+)
+
+// 当前目录 EXIF 就绪后写入纯内存缓存（切目录或切照片后仍可瞬时读取）
+function syncDirectFolderCache() {
+  if (!props.selectedFolder || loading.value || appState.state.exifLoading) return
+  folderStatsCache.setDirect(
+    buildDirectSnapshot(props.selectedFolder, rawImages.value, folders.value.length),
+  )
+}
+
+watch(
+  [
+    () => props.selectedFolder,
+    () => appState.state.exifLoading,
+    () => loading.value,
+    () => rawImages.value.length,
+    () => folders.value.length,
+  ],
+  syncDirectFolderCache,
   { immediate: true },
 )
 
@@ -540,25 +854,44 @@ function onImageClick(index: number, e: MouseEvent) {
       selectedIndices.value.clear()
     }
     for (let i = start; i <= end; i++) {
-      selectedIndices.value.add(i)
+      if (entries.value[i]?.kind === 'image') {
+        selectedIndices.value.add(i)
+      }
     }
+    selectedIndex.value = index
+    emit('image-selected', entry.image)
   } else if (isCtrl) {
     // Ctrl/Cmd 点选：切换单个选中状态
     if (selectedIndices.value.has(index)) {
       selectedIndices.value.delete(index)
-    } else {
-      selectedIndices.value.add(index)
+      if (selectedIndices.value.size === 0) {
+        selectedIndex.value = -1
+        lastAnchorIndex.value = -1
+        emit('selection-cleared')
+        return
+      }
+      if (selectedIndex.value === index) {
+        const remaining = Array.from(selectedIndices.value)
+        const nextFocus = remaining[remaining.length - 1]
+        selectedIndex.value = nextFocus
+        lastAnchorIndex.value = nextFocus
+        const focusedEntry = entries.value[nextFocus]
+        if (focusedEntry?.kind === 'image') emit('image-selected', focusedEntry.image)
+      }
+      return
     }
+    selectedIndices.value.add(index)
     lastAnchorIndex.value = index
     selectedIndex.value = index
+    emit('image-selected', entry.image)
   } else {
     // 普通点击：单选
     selectedIndex.value = index
     lastAnchorIndex.value = index
     selectedIndices.value.clear()
     selectedIndices.value.add(index)
+    emit('image-selected', entry.image)
   }
-  emit('image-selected', entry.image)
 }
 
 function onImageDblClick(index: number) {
@@ -595,7 +928,14 @@ function onContextMenu(e: MouseEvent) {
 
   const hasSelection = selectedIndices.value.size > 0
   const menuItems: MenuItemDef[] = [
-    { label: '刷新目录', icon: RefreshCw, action: () => { void loadDirectory() } },
+    {
+      label: '刷新目录',
+      icon: RefreshCw,
+      action: () => {
+        folderStatsCache.invalidatePathAndAncestors(props.selectedFolder)
+        void loadDirectory()
+      },
+    },
   ]
 
   if (hasSelection) {
@@ -625,7 +965,8 @@ function requestDelete() {
 
 function selectedImages(): ImageGroup[] {
   const list: ImageGroup[] = []
-  for (const index of selectedIndices.value) {
+  const orderedIndices = Array.from(selectedIndices.value).sort((a, b) => a - b)
+  for (const index of orderedIndices) {
     const entry = entries.value[index]
     if (entry?.kind === 'image') list.push(entry.image)
   }
@@ -662,17 +1003,27 @@ function closeExifDialog() {
 }
 
 /// 0.3.4：EXIF 弹窗确认后立即关闭，由后台批量任务写入并显示进度条。
-async function handleExifConfirm(fields: ExifWriteRequest) {
+async function handleExifConfirm(fields: ExifWriteRequest, options?: ExifDialogSubmitOptions) {
   const selected = selectedImages()
   const filePaths: string[] = []
   const pathToImage = new Map<string, ImageGroup>()
-  selected.forEach(img => {
+  const stepSeconds = options?.datetimeStepSeconds ?? 0
+  const useIncrement = !!fields.datetime && stepSeconds > 0 && selected.length > 1
+  const datetimeOverrides: Array<string | null> = []
+
+  selected.forEach((img, groupIndex) => {
     const paths = img.allPaths?.length
       ? img.allPaths
       : [img.jpgPath, img.rawPath].filter((p): p is string => !!p)
+    const groupDatetime = useIncrement && fields.datetime
+      ? addSecondsToExifDateTime(fields.datetime, groupIndex * stepSeconds)
+      : null
     for (const p of paths) {
       filePaths.push(p)
       pathToImage.set(p, img)
+      if (useIncrement) {
+        datetimeOverrides.push(groupDatetime)
+      }
     }
   })
 
@@ -689,6 +1040,7 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
       taskId,
       filePaths,
       fields,
+      datetimeOverrides: useIncrement ? datetimeOverrides : null,
     })
     const failed = results.filter(result => !result.success)
     const errorDetails = failed
@@ -697,6 +1049,7 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
     appState.finishTask(taskId, failed.length, errorDetails)
 
     // 直接使用后端随结果回传的 exifInfo 更新缓存，省去 N 次串行 read_exif IPC
+    let anyUpdated = false
     for (const result of results) {
       if (!result.success || !result.exifInfo) continue
       const img = pathToImage.get(result.filePath)
@@ -704,7 +1057,18 @@ async function handleExifConfirm(fields: ExifWriteRequest) {
       const primaryPath = img.jpgPath || img.rawPath
       if (result.filePath === primaryPath || !img.exifInfo) {
         img.exifInfo = result.exifInfo
+        anyUpdated = true
       }
+    }
+    if (anyUpdated) {
+      gearStore.recordHistory({
+        cameraMake: fields.cameraMake,
+        cameraModel: fields.cameraModel,
+        lensModel: fields.lensModel,
+        filmStock: fields.filmStock,
+      })
+      folderStatsCache.invalidatePathAndAncestors(props.selectedFolder)
+      syncDirectFolderCache()
     }
   } catch (e) {
     console.error('Failed to write EXIF info:', e)
@@ -801,18 +1165,27 @@ function applyHdrResults(results: HdrConvertResult[]) {
     image.modifiedTime = String(now)
     thumbRevisions.value[image.baseName] = now
   }
+  folderStatsCache.invalidatePathAndAncestors(props.selectedFolder)
+  syncDirectFolderCache()
+}
+
+function isSelectableImageInCurrentMode(index: number): boolean {
+  const entry = entries.value[index]
+  if (!entry || entry.kind !== 'image') return false
+  if (props.mode === 'grid' && groupedLayout.value.collapsedEntrySet.has(index)) return false
+  return true
 }
 
 function navigateImage(direction: number) {
   if (entries.value.length === 0) return
-  // 首次按方向键且未选中任何图片时，默认落到第一张照片
+  // 首次按方向键且未选中任何图片时，默认落到第一张可见照片
   let newIndex = selectedIndex.value < 0
     ? (direction > 0 ? 0 : entries.value.length - 1)
     : selectedIndex.value + direction
   while (
     newIndex >= 0 &&
     newIndex < entries.value.length &&
-    entries.value[newIndex].kind !== 'image'
+    !isSelectableImageInCurrentMode(newIndex)
   ) {
     newIndex += direction
   }
@@ -827,29 +1200,41 @@ function navigateImage(direction: number) {
 
 function navigateGridVertical(deltaRow: -1 | 1) {
   if (props.mode !== 'grid' || entries.value.length === 0) return
-  const cols = itemsPerRow.value
-  if (cols <= 0) return
   if (selectedIndex.value < 0) {
     navigateImage(1)
     return
   }
-  let target = selectedIndex.value + deltaRow * cols
-  if (target < 0 || target >= entries.value.length) return
-  // 如果落到文件夹行，按同方向寻找最近的图片
-  if (entries.value[target].kind !== 'image') {
-    const step = deltaRow > 0 ? 1 : -1
-    while (target >= 0 && target < entries.value.length && entries.value[target].kind !== 'image') {
-      target += step
-    }
-    if (target < 0 || target >= entries.value.length) return
+
+  const rows = gridRows.value
+  const curRowIdx = groupedLayout.value.entryToRowIndex.get(selectedIndex.value)
+  if (curRowIdx === undefined) {
+    navigateImage(deltaRow)
+    return
   }
-  const entry = entries.value[target]
-  if (entry.kind !== 'image') return
-  selectedIndex.value = target
-  lastAnchorIndex.value = target
-  selectedIndices.value = new Set([target])
-  emit('image-selected', entry.image)
-  ensureIndexVisible(target)
+  const curRow = rows[curRowIdx]
+  if (!curRow || curRow.type !== 'cells') return
+  const colIdx = Math.max(0, curRow.cells.findIndex(c => c.globalIndex === selectedIndex.value))
+
+  let probe = curRowIdx + deltaRow
+  while (probe >= 0 && probe < rows.length) {
+    const candidateRow = rows[probe]
+    if (candidateRow.type === 'cells') {
+      const preferred = candidateRow.cells[Math.min(colIdx, candidateRow.cells.length - 1)]
+      const targetCell =
+        preferred?.kind === 'image'
+          ? preferred
+          : candidateRow.cells.find(c => c.kind === 'image')
+      if (targetCell?.image) {
+        selectedIndex.value = targetCell.globalIndex
+        lastAnchorIndex.value = targetCell.globalIndex
+        selectedIndices.value = new Set([targetCell.globalIndex])
+        emit('image-selected', targetCell.image)
+        ensureIndexVisible(targetCell.globalIndex)
+        return
+      }
+    }
+    probe += deltaRow
+  }
 }
 
 function canNavigate(direction: -1 | 1): boolean {
@@ -964,9 +1349,12 @@ function ensureIndexVisible(index: number, instant = false) {
   } else {
     const el = gridScrollerRef.value?.$el as HTMLElement | undefined
     if (!el) return
-    const rowIndex = Math.floor(index / itemsPerRow.value)
-    const itemTop = rowIndex * rowHeight.value
-    const itemBottom = itemTop + rowHeight.value
+    const rowIdx = groupedLayout.value.entryToRowIndex.get(index)
+    if (rowIdx === undefined) return
+    const row = gridRows.value[rowIdx]
+    if (!row) return
+    const itemTop = SCROLLER_TOP_MARGIN + row.topOffset
+    const itemBottom = itemTop + row.size
     if (itemTop < el.scrollTop) {
       el.scrollTop = itemTop
     } else if (itemBottom > el.scrollTop + el.clientHeight) {
@@ -978,15 +1366,20 @@ function ensureIndexVisible(index: number, instant = false) {
 watch(() => props.selectedFolder, loadDirectory)
 
 // 模式切换后恢复滚动位置到选中的图片
-const gridScrollerRef = ref<{ scrollToItem: (index: number) => void; $el: HTMLElement } | null>(null)
+const gridScrollerRef = ref<{
+  scrollToItem: (index: number, options?: { align?: 'start' | 'center' | 'end' | 'nearest'; smooth?: boolean }) => void
+  $el: HTMLElement
+} | null>(null)
 const stripScrollerRef = ref<{ scrollToItem: (index: number) => void; $el: HTMLElement } | null>(null)
 
 watch(() => props.mode, (newMode) => {
   if (selectedIndex.value >= 0) {
     nextTick(() => {
       if (newMode === 'grid' && gridScrollerRef.value) {
-        const rowIndex = Math.floor(selectedIndex.value / itemsPerRow.value)
-        gridScrollerRef.value.scrollToItem(rowIndex)
+        const rowIndex = groupedLayout.value.entryToRowIndex.get(selectedIndex.value)
+        if (rowIndex !== undefined) {
+          gridScrollerRef.value.scrollToItem(rowIndex)
+        }
       } else if (newMode === 'strip' && stripScrollerRef.value) {
         const range = getStripRangeForEntry(selectedIndex.value)
         stripScrollerRef.value.scrollToItem(range?.start ?? selectedIndex.value)
@@ -1025,10 +1418,8 @@ watch([() => props.mode, () => entries.value.length], () => {
   nextTick(measureGridWidth)
 })
 
-// RecycleScroller 只 watch items / sizes，不会监听 item-size 变化。
-// 列数不变但窗口变宽时行高会变，必须手动刷新虚拟滚动的行位置，
-// 否则 transform 仍按旧行高计算，行与行之间会出现空隙或重叠。
-watch(rowHeight, () => {
+// 列数不变但窗口变宽、或分组/折叠改变行高度时，刷新虚拟滚动行位置
+watch([rowHeight, () => props.groupBy, collapsedGroups], () => {
   nextTick(() => {
     const scroller = gridScrollerRef.value as unknown as {
       updateVisibleItems?: (checkItem: boolean) => void
@@ -1037,6 +1428,20 @@ watch(rowHeight, () => {
   })
 })
 
+function clearSelection() {
+  if (
+    selectedIndices.value.size === 0 &&
+    selectedIndex.value < 0 &&
+    appState.state.currentImage === null
+  ) {
+    return
+  }
+  selectedIndices.value = new Set()
+  selectedIndex.value = -1
+  lastAnchorIndex.value = -1
+  emit('selection-cleared')
+}
+
 // 拖拽框选：记录按下时已有选区（Ctrl 加选时以快照为基准，避免缩小框选时残留）
 let baseDragSelection = new Set<number>()
 
@@ -1044,7 +1449,14 @@ function onMouseDown(e: MouseEvent) {
   if (props.mode !== 'grid') return
   if (e.button !== 0) return
   const target = e.target as HTMLElement
-  if (target.closest('.image-thumbnail') || target.closest('.folder-thumbnail')) return
+  if (
+    target.closest('.image-thumbnail') ||
+    target.closest('.folder-thumbnail') ||
+    target.closest('.group-header') ||
+    target.closest('.open-folder-btn')
+  ) {
+    return
+  }
 
   const container = browserEl.value
   if (!container) return
@@ -1082,13 +1494,13 @@ function onMouseMove(e: MouseEvent) {
   }
 }
 
-// 拖拽框选：纯数学坐标计算命中单元格（零 DOM 查询、零回流、支持跨虚拟滚动范围框选）
+// 拖拽框选：基于变高分组行累加偏移的纯数学坐标命中（零 DOM 查询、支持跨分组与虚拟滚动）
 function updateDragSelection(e: MouseEvent) {
   if (!dragRect.value) return
 
   const cols = itemsPerRow.value
-  const total = entries.value.length
-  if (cols <= 0 || total === 0) return
+  const rows = gridRows.value
+  if (cols <= 0 || rows.length === 0) return
 
   const width = containerWidth.value || browserEl.value?.clientWidth || 0
   if (width <= 0) return
@@ -1101,33 +1513,25 @@ function updateDragSelection(e: MouseEvent) {
   const usableWidth = width - GRID_PADDING * 2
   const colWidth = (usableWidth - (cols - 1) * GRID_GAP) / cols
   const colStride = colWidth + GRID_GAP
-  const rHeight = rowHeight.value
-  const cardHeight = rHeight - GRID_GAP
-  const topOffset = GRID_PADDING
-  const totalRows = Math.ceil(total / cols)
-
-  const minRow = Math.max(0, Math.floor((selTop - topOffset) / rHeight))
-  const maxRow = Math.min(totalRows - 1, Math.floor((selBottom - topOffset) / rHeight))
   const minCol = Math.max(0, Math.floor((selLeft - GRID_PADDING) / colStride))
   const maxCol = Math.min(cols - 1, Math.floor((selRight - GRID_PADDING) / colStride))
 
   const nextSelected = e.ctrlKey || e.metaKey ? new Set(baseDragSelection) : new Set<number>()
 
-  for (let row = minRow; row <= maxRow; row++) {
-    const cellTop = topOffset + row * rHeight
-    const cellBottom = cellTop + cardHeight
-    if (cellBottom <= selTop || cellTop >= selBottom) continue
+  for (const row of rows) {
+    if (row.type !== 'cells') continue
+    const cellTop = SCROLLER_TOP_MARGIN + row.topOffset
+    const cellBottom = cellTop + (row.size - GRID_GAP)
+    if (cellBottom <= selTop) continue
+    if (cellTop >= selBottom) break
 
     for (let col = minCol; col <= maxCol; col++) {
-      const idx = row * cols + col
-      if (idx >= total) break
-      const entry = entries.value[idx]
-      if (!entry || entry.kind !== 'image') continue
-
+      const cell = row.cells[col]
+      if (!cell || cell.kind !== 'image') continue
       const cellLeft = GRID_PADDING + col * colStride
       const cellRight = cellLeft + colWidth
       if (cellRight > selLeft && cellLeft < selRight) {
-        nextSelected.add(idx)
+        nextSelected.add(cell.globalIndex)
       }
     }
   }
@@ -1135,7 +1539,7 @@ function updateDragSelection(e: MouseEvent) {
   selectedIndices.value = nextSelected
 }
 
-// 拖拽框选：鼠标释放
+// 拖拽框选：鼠标释放（普通单击网格空白处清空选中，切回文件夹信息）
 function onMouseUp(e: MouseEvent) {
   window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('mouseup', onMouseUp)
@@ -1145,9 +1549,14 @@ function onMouseUp(e: MouseEvent) {
     if (selectedIndices.value.size > 0) {
       const firstIndex = Math.min(...selectedIndices.value)
       selectedIndex.value = firstIndex
+      lastAnchorIndex.value = firstIndex
       const entry = entries.value[firstIndex]
       if (entry?.kind === 'image') emit('image-selected', entry.image)
+    } else if (!(e.ctrlKey || e.metaKey)) {
+      clearSelection()
     }
+  } else if (!(e.ctrlKey || e.metaKey)) {
+    clearSelection()
   }
 
   isDragging.value = false
@@ -1188,6 +1597,7 @@ onMounted(() => {
 onUnmounted(() => {
   warmedThumbUrls.clear()
   prefetchedThumbImages = []
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
   if (exifDialogVisible.value) appState.setModalOpen(false)
   if (hdrDialogVisible.value) appState.setModalOpen(false)
   if (resizeRafId !== null) window.cancelAnimationFrame(resizeRafId)
@@ -1198,6 +1608,47 @@ onUnmounted(() => {
   window.removeEventListener('mouseup', onMouseUp)
   window.removeEventListener('keydown', onKeyDown)
 })
+
+/// 从右侧焦段统计卡片跳转定位到对应焦段分组（返回当前目录是否包含该焦段照片）。
+async function scrollToFocalBucket(bucketId: FocalBucketId): Promise<boolean> {
+  if (appState.state.exifLoading) return false
+  const hasDirectPhoto = rawImages.value.some(
+    img => resolveFocalLength(img.exifInfo, gearStore.state.cameraCropMap).bucketId === bucketId,
+  )
+  if (!hasDirectPhoto) return false
+
+  if (collapsedGroups.value.has(bucketId)) {
+    const next = new Set(collapsedGroups.value)
+    next.delete(bucketId)
+    collapsedGroups.value = next
+  }
+
+  await nextTick()
+  const headerRowIdx = groupedLayout.value.headerRowByGroupKey.get(bucketId)
+  if (headerRowIdx === undefined) return false
+
+  const row = gridRows.value[headerRowIdx]
+  const scroller = gridScrollerRef.value
+  if (scroller) {
+    if (typeof scroller.scrollToItem === 'function') {
+      scroller.scrollToItem(headerRowIdx, { align: 'start', smooth: true })
+    } else if (row && scroller.$el) {
+      scroller.$el.scrollTo({
+        top: Math.max(0, SCROLLER_TOP_MARGIN + row.topOffset),
+        behavior: 'smooth',
+      })
+    }
+  }
+
+  highlightedGroupKey.value = bucketId
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
+  highlightTimer = window.setTimeout(() => {
+    highlightedGroupKey.value = null
+    highlightTimer = null
+  }, 1600)
+
+  return true
+}
 
 function setImageRatingLocal(image: ImageGroup, rating: number) {
   const target = imageIndex.get(image.baseName) ?? image
@@ -1212,6 +1663,10 @@ function setImageRatingLocal(image: ImageGroup, rating: number) {
       cameraModel: null,
       lensModel: null,
       focalLength: null,
+      focalLength35mm: null,
+      focalPlaneCropFactor: null,
+      filmFormat: null,
+      filmStock: null,
       shutterSpeed: null,
       aperture: null,
       iso: null,
@@ -1300,6 +1755,9 @@ function removeImages(paths: string[]) {
     const remainingPaths = getOrderedGroupPaths(appState.state.currentImage)
     appState.setCurrentFilePath(remainingPaths[0] ?? null)
   }
+
+  folderStatsCache.invalidatePathAndAncestors(props.selectedFolder)
+  syncDirectFolderCache()
 }
 
 /// 获取当前组内其余格式文件 + 前后相邻图片的完整 photo:// URL（与 ImageViewer 加载 URL 严格一致，命中浏览器内存缓存）
@@ -1394,12 +1852,16 @@ defineExpose({
   canNavigate,
   openSelectedImage,
   requestDelete,
+  clearSelection,
+  scrollToFocalBucket,
   selectedIndices,
   selectedImages,
   getAdjacentPhotoUrls,
   getAdjacentPhotoPaths,
   getNextPhotoPath,
   images,
+  rawImages,
+  folders,
   updateImageRating,
   setImageRatingLocal,
   setFileEditedLocal,
@@ -1440,18 +1902,50 @@ defineExpose({
       <p class="empty-desc">此目录中没有子文件夹或支持的图像文件</p>
     </div>
 
-    <!-- Grid 模式：大图标网格，垂直滚动 -->
+    <!-- Grid 模式：大图标网格，垂直滚动（支持不分组与按日期/焦段变高分组） -->
     <RecycleScroller
       v-else-if="mode === 'grid'"
       ref="gridScrollerRef"
       class="scroller"
-      :items="imageRows"
-      :item-size="rowHeight"
-      key-field="index"
+      :items="gridRows"
+      :item-size="null"
+      size-field="size"
+      type-field="type"
+      key-field="id"
       direction="vertical"
       v-slot="{ item }"
     >
-      <div class="thumbnail-row" :style="rowStyle" role="row">
+      <div
+        v-if="item.type === 'header'"
+        class="group-header"
+        :class="[
+          item.isFirst && 'group-header--first',
+          highlightedGroupKey === item.groupKey && 'group-header--highlight',
+        ]"
+        role="button"
+        tabindex="0"
+        :aria-expanded="!item.collapsed"
+        @click.stop="toggleGroupCollapsed(item.groupKey)"
+        @keydown.enter.prevent="toggleGroupCollapsed(item.groupKey)"
+        @keydown.space.prevent="toggleGroupCollapsed(item.groupKey)"
+      >
+        <ChevronRight
+          v-if="item.collapsed"
+          class="group-chevron"
+          aria-hidden="true"
+        />
+        <ChevronDown
+          v-else
+          class="group-chevron"
+          aria-hidden="true"
+        />
+        <span class="group-title">{{ item.title }}</span>
+        <span v-if="item.subtitle" class="group-subtitle tabular-nums">{{ item.subtitle }}</span>
+        <span class="group-count tabular-nums">{{ item.count }} {{ item.unit }}</span>
+        <span class="group-rule" aria-hidden="true" />
+      </div>
+
+      <div v-else class="thumbnail-row" :style="rowStyle" role="row">
         <template v-for="cell in item.cells" :key="cell.key">
           <FolderThumbnail
             v-if="cell.kind === 'folder' && cell.folder"
@@ -1628,7 +2122,83 @@ defineExpose({
 }
 
 .scroller :deep(.vue-recycle-scroller__item-wrapper) {
-  padding: 16px 0;
+  margin: 12px 0;
+}
+
+/* 分组标题行：参考资源管理器 / Finder 的清爽横向节标题 + 细分割线 */
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 10px 18px 0;
+  cursor: pointer;
+  user-select: none;
+  color: var(--foreground);
+  transition: color var(--transition-fast);
+}
+
+.group-header--first {
+  height: 38px;
+  padding-top: 0;
+}
+
+.group-header:hover .group-chevron,
+.group-header:hover .group-title {
+  color: var(--selection-accent);
+}
+
+.group-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+  transition: color var(--transition-fast);
+}
+
+.group-title {
+  font-size: 13px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: color var(--transition-fast);
+}
+
+.group-subtitle {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-dim);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  white-space: nowrap;
+}
+
+.group-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.group-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--border);
+  margin-left: 4px;
+}
+
+.group-header--highlight .group-title {
+  color: var(--selection-accent);
+}
+
+.group-header--highlight .group-rule {
+  background: var(--selection-border-amber);
+}
+
+.group-header--highlight .group-subtitle {
+  background: var(--selection-soft);
+  color: var(--selection-accent);
 }
 
 /* 等宽列：列数由 gridMetrics 计算，满行左右对称留白 16px */

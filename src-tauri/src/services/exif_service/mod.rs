@@ -78,6 +78,43 @@ pub fn read_exif(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
     read_metadata(file_path).map(|(info, _)| info)
 }
 
+/// 轻量只读 EXIF 头部（专为递归焦段统计优化）：
+/// 跳过像素尺寸解码兜底与文件元数据 syscall，BMP 直接返回空 EXIF。
+pub fn read_exif_for_stats(file_path: &Path) -> Result<ExifInfo, crate::error::AppError> {
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("jpg") | Some("jpeg") => {
+            let (exif_opt, _, _) = common::read_jpeg_header_metadata(file_path)?;
+            Ok(exif_opt.unwrap_or_default())
+        }
+        Some("raf") => match raf::read_exif_raf(file_path) {
+            Ok(info) => Ok(info),
+            Err(crate::error::AppError::Exif(_)) => Ok(ExifInfo::default()),
+            Err(e) => Err(e),
+        },
+        Some("dng") => match dng::read_exif_dng(file_path) {
+            Ok(info) => Ok(info),
+            Err(crate::error::AppError::Exif(_)) => Ok(ExifInfo::default()),
+            Err(e) => Err(e),
+        },
+        Some("tif") | Some("tiff") | Some("fff") | Some("3f") => match tiff::read_exif_tiff(file_path) {
+            Ok(info) => Ok(info),
+            Err(crate::error::AppError::Exif(_)) => Ok(ExifInfo::default()),
+            Err(e) => Err(e),
+        },
+        Some("bmp") => Ok(ExifInfo::default()),
+        _ => match jpg::read_exif_jpg(file_path) {
+            Ok(info) => Ok(info),
+            Err(crate::error::AppError::Exif(_)) => Ok(ExifInfo::default()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
 /// 从图像文件本身读取像素尺寸（仅解析文件头，不解码像素数据）。
 /// 作为 EXIF 中缺少尺寸标签时的兜底来源。
 fn read_image_dimensions(file_path: &Path, ext: Option<&str>) -> Option<(u32, u32)> {
@@ -150,6 +187,10 @@ pub fn build_exif_app1_payload(info: &ExifInfo) -> Option<Vec<u8>> {
         camera_model: info.camera_model.clone().filter(|s| !s.trim().is_empty()),
         lens_model: info.lens_model.clone().filter(|s| !s.trim().is_empty()),
         focal_length: info.focal_length,
+        focal_length_35mm: info.focal_length_35mm,
+        focal_length_crop_factor: None,
+        film_format: info.film_format.clone().filter(|s| !s.trim().is_empty()),
+        film_stock: info.film_stock.clone().filter(|s| !s.trim().is_empty()),
         shutter_speed: info.shutter_speed.clone().filter(|s| !s.trim().is_empty()),
         aperture: info.aperture,
         iso: info.iso,
@@ -443,6 +484,79 @@ mod tests {
         let gain = image::load_from_memory(&bytes[secondary_start..]).expect("gain map JPEG must decode");
         assert_eq!(gain.width(), 32);
         assert_eq!(gain.height(), 24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_and_read_focal_length_35mm_across_formats() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let data_dir = root.join("test_data");
+        let dir = root
+            .join("test_output")
+            .join(format!("fl35_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let req = ExifWriteRequest {
+            focal_length: Some(80.0),
+            focal_length_35mm: Some(44),
+            film_format: Some("6x6".to_string()),
+            film_stock: Some("Kodak Portra 400".to_string()),
+            ..Default::default()
+        };
+
+        for (src_name, dst_name) in [
+            ("sample.jpg", "fl35.jpg"),
+            ("000226830002.tif", "fl35.tif"),
+            ("sample.RAF", "fl35.RAF"),
+            ("DSCF0409.dng", "fl35.dng"),
+        ] {
+            let dst = dir.join(dst_name);
+            std::fs::copy(data_dir.join(src_name), &dst).unwrap();
+            let dst_str = dst.to_string_lossy().to_string();
+            write_exif_fields(&[dst_str.clone()], &req).expect("write focal_length_35mm should succeed");
+
+            let info = read_exif_for_stats(&dst).expect("read_exif_for_stats should succeed");
+            assert_eq!(
+                info.focal_length_35mm,
+                Some(44),
+                "{dst_name} should read back focal_length_35mm = 44"
+            );
+            assert!(
+                info.focal_length.map_or(false, |v| (v - 80.0).abs() < 0.2),
+                "{dst_name} should read back focal_length ≈ 80.0, got {:?}",
+                info.focal_length
+            );
+            assert_eq!(
+                info.film_format.as_deref(),
+                Some("6x6"),
+                "{dst_name} should read back film_format = 6x6"
+            );
+            assert_eq!(
+                info.film_stock.as_deref(),
+                Some("Kodak Portra 400"),
+                "{dst_name} should read back film_stock = Kodak Portra 400"
+            );
+
+            // 验证中文胶卷名写入 & 仅更新胶卷时保留已有画幅
+            let zh_req = ExifWriteRequest {
+                film_stock: Some("乐凯 Lucky SHD 100".to_string()),
+                ..Default::default()
+            };
+            write_exif_fields(&[dst_str], &zh_req).expect("write Chinese film_stock should succeed");
+            let info2 = read_exif_for_stats(&dst).expect("re-read should succeed");
+            assert_eq!(
+                info2.film_format.as_deref(),
+                Some("6x6"),
+                "{dst_name} should preserve existing film_format when only updating film_stock"
+            );
+            assert_eq!(
+                info2.film_stock.as_deref(),
+                Some("乐凯 Lucky SHD 100"),
+                "{dst_name} should read back Chinese film_stock"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

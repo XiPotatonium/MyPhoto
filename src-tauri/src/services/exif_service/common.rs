@@ -130,8 +130,23 @@ pub(super) fn parse_exif_data(exif_data: &exif::Exif) -> Result<ExifInfo, crate:
     if let Some(field) = exif_data.get_field(exif::Tag::FocalLength, exif::In::PRIMARY) {
         if let exif::Value::Rational(ref v) = field.value {
             if let Some(r) = v.first() {
-                info.focal_length = Some(r.to_f64() as f32);
+                let fl = r.to_f64();
+                if fl.is_finite() && fl > 0.0 {
+                    info.focal_length = Some(fl as f32);
+                }
             }
+        }
+    }
+
+    // Focal Length In 35mm Film (Tag 0xA405; 0 means unknown per EXIF spec)
+    if let Some(field) = exif_data.get_field(exif::Tag::FocalLengthIn35mmFilm, exif::In::PRIMARY) {
+        let val = match &field.value {
+            exif::Value::Short(v) => v.first().copied(),
+            exif::Value::Long(v) => v.first().and_then(|&x| u16::try_from(x).ok()),
+            _ => None,
+        };
+        if let Some(v) = val.filter(|&v| v > 0) {
+            info.focal_length_35mm = Some(v);
         }
     }
 
@@ -162,20 +177,32 @@ pub(super) fn parse_exif_data(exif_data: &exif::Exif) -> Result<ExifInfo, crate:
         }
     }
 
-    // Image dimensions
-    if let Some(field) = exif_data.get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY) {
+    // Image dimensions (PixelX/YDimension, falling back to ImageWidth/ImageLength)
+    if let Some(field) = exif_data
+        .get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY)
+        .or_else(|| exif_data.get_field(exif::Tag::ImageWidth, exif::In::PRIMARY))
+    {
         if let exif::Value::Long(ref v) = field.value {
             info.image_width = v.first().copied();
         } else if let exif::Value::Short(ref v) = field.value {
             info.image_width = v.first().map(|&x| x as u32);
         }
     }
-    if let Some(field) = exif_data.get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY) {
+    if let Some(field) = exif_data
+        .get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY)
+        .or_else(|| exif_data.get_field(exif::Tag::ImageLength, exif::In::PRIMARY))
+    {
         if let exif::Value::Long(ref v) = field.value {
             info.image_height = v.first().copied();
         } else if let exif::Value::Short(ref v) = field.value {
             info.image_height = v.first().map(|&x| x as u32);
         }
+    }
+
+    // 仅在缺失原生 35mm 等效焦距时尝试通过焦平面分辨率反推标准数码画幅系数
+    if info.focal_length_35mm.is_none() && info.focal_length.is_some() {
+        info.focal_plane_crop_factor =
+            infer_focal_plane_crop_factor(exif_data, info.image_width, info.image_height);
     }
 
     // Orientation
@@ -196,7 +223,249 @@ pub(super) fn parse_exif_data(exif_data: &exif::Exif) -> Result<ExifInfo, crate:
         }
     }
 
+    // UserComment (Tag 0x9286): 解析结构化胶片画幅与胶卷型号
+    if let Some(comment) = extract_user_comment(exif_data) {
+        let (fmt, film, _) = parse_film_meta_from_comment(&comment);
+        info.film_format = fmt;
+        info.film_stock = film;
+    }
+
     Ok(info)
+}
+
+/// 从已解析的 EXIF 数据中读取 `UserComment`（Tag 0x9286）文本。
+pub(super) fn extract_user_comment(exif_data: &exif::Exif) -> Option<String> {
+    let field = exif_data.get_field(exif::Tag::UserComment, exif::In::PRIMARY)?;
+    match &field.value {
+        exif::Value::Undefined(bytes, _) | exif::Value::Byte(bytes) => decode_user_comment(bytes),
+        exif::Value::Ascii(vecs) => {
+            for s in vecs {
+                if let Some(decoded) = decode_user_comment(s) {
+                    return Some(decoded);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// 解码 EXIF `UserComment` 原始字节（兼容 `ASCII\0\0\0`、`UNICODE\0` UTF-16 BE/LE/UTF-8 及无前缀裸 UTF-8）。
+pub(super) fn decode_user_comment(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+
+    let text = if raw.len() >= 8 && &raw[..8] == b"ASCII\0\0\0" {
+        String::from_utf8_lossy(&raw[8..])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string()
+    } else if raw.len() >= 8 && &raw[..8] == b"UNICODE\0" {
+        let body = &raw[8..];
+        if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
+            decode_utf16_be(&body[2..])
+        } else if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+            decode_utf16_le(&body[2..])
+        } else if !body.contains(&0) {
+            // 部分工具会在 UNICODE\0 后直接写 UTF-8
+            String::from_utf8_lossy(body).trim().to_string()
+        } else {
+            // 无 BOM 的 UTF-16：通过统计高字节为 0 的偶/奇位判断字节序
+            let even_zeros = body.iter().step_by(2).filter(|&&b| b == 0).count();
+            let odd_zeros = body.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+            if odd_zeros > even_zeros {
+                decode_utf16_le(body)
+            } else {
+                decode_utf16_be(body)
+            }
+        }
+    } else if raw.len() >= 8 && (&raw[..8] == b"\0\0\0\0\0\0\0\0" || &raw[..8] == b"JIS\0\0\0\0\0") {
+        String::from_utf8_lossy(&raw[8..])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string()
+    } else {
+        String::from_utf8_lossy(raw)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    };
+
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units).trim().to_string()
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units).trim().to_string()
+}
+
+/// 按 EXIF 2.32 规范编码 `UserComment`：纯 ASCII 用 `ASCII\0\0\0`，含非 ASCII（如中文）用 `UNICODE\0` + UTF-16BE BOM。
+pub(super) fn encode_user_comment(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        let mut out = Vec::with_capacity(8 + text.len());
+        out.extend_from_slice(b"ASCII\0\0\0");
+        out.extend_from_slice(text.as_bytes());
+        out
+    } else {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut out = Vec::with_capacity(10 + units.len() * 2);
+        out.extend_from_slice(b"UNICODE\0");
+        out.extend_from_slice(&[0xFE, 0xFF]); // UTF-16BE BOM，与 TIFF 端序无关
+        for u in units {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// 从 `UserComment` 文本中解析 `Format: ...`、`Film: ...` 以及其他自由备注片段。
+pub(super) fn parse_film_meta_from_comment(
+    comment: &str,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut format: Option<String> = None;
+    let mut film: Option<String> = None;
+    let mut others: Vec<String> = Vec::new();
+
+    for raw_seg in comment.split(|c| c == ';' || c == '；') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if lower.starts_with("format:") {
+            let val = seg[7..].trim();
+            if !val.is_empty() {
+                format = Some(val.to_string());
+            }
+        } else if lower.starts_with("film:") {
+            let val = seg[5..].trim();
+            if !val.is_empty() {
+                film = Some(val.to_string());
+            }
+        } else {
+            others.push(seg.to_string());
+        }
+    }
+
+    (format, film, others)
+}
+
+/// 将新写入的 `film_format` / `film_stock` 合并到现有 `UserComment` 中，保留用户原有的其他备注文字。
+pub(super) fn merge_film_meta_comment(
+    existing: Option<&str>,
+    new_format: Option<&str>,
+    new_film: Option<&str>,
+) -> Option<String> {
+    let (old_format, old_film, others) = existing
+        .map(parse_film_meta_from_comment)
+        .unwrap_or((None, None, Vec::new()));
+
+    let final_format = match new_format {
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        None => old_format,
+    };
+
+    let final_film = match new_film {
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        None => old_film,
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(fmt) = final_format {
+        parts.push(format!("Format: {}", fmt));
+    }
+    if let Some(film) = final_film {
+        parts.push(format!("Film: {}", film));
+    }
+    parts.extend(others);
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// 尝试从 EXIF 焦平面分辨率与像素尺寸反推 35mm 等效裁切系数。
+/// 仅当推算结果接近常见物理数码传感器画幅（±5%）时采信，避免后期二次裁切导致系数虚高。
+fn infer_focal_plane_crop_factor(
+    exif_data: &exif::Exif,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Option<f32> {
+    let (w, h) = (width?, height?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let x_res = match exif_data
+        .get_field(exif::Tag::FocalPlaneXResolution, exif::In::PRIMARY)?
+        .value
+    {
+        exif::Value::Rational(ref v) => v.first().map(|r| r.to_f64())?,
+        _ => return None,
+    };
+    let y_res = match exif_data
+        .get_field(exif::Tag::FocalPlaneYResolution, exif::In::PRIMARY)?
+        .value
+    {
+        exif::Value::Rational(ref v) => v.first().map(|r| r.to_f64())?,
+        _ => return None,
+    };
+    if !x_res.is_finite() || !y_res.is_finite() || x_res <= 0.0 || y_res <= 0.0 {
+        return None;
+    }
+
+    let unit = match exif_data
+        .get_field(exif::Tag::FocalPlaneResolutionUnit, exif::In::PRIMARY)?
+        .value
+    {
+        exif::Value::Short(ref v) => *v.first()?,
+        _ => return None,
+    };
+    let mm_per_unit = match unit {
+        2 => 25.4,   // inch
+        3 => 10.0,   // cm
+        4 => 1.0,    // mm
+        5 => 0.001,  // micrometer
+        _ => return None,
+    };
+
+    let sensor_w_mm = (w as f64 / x_res) * mm_per_unit;
+    let sensor_h_mm = (h as f64 / y_res) * mm_per_unit;
+    let diag_mm = (sensor_w_mm * sensor_w_mm + sensor_h_mm * sensor_h_mm).sqrt();
+    if !diag_mm.is_finite() || diag_mm < 4.0 || diag_mm > 90.0 {
+        return None;
+    }
+
+    let raw_crop = 43.266615 / diag_mm; // 35mm 全画幅对角线 sqrt(36^2 + 24^2)
+    const STANDARD_CROPS: &[f64] = &[0.64, 0.79, 1.0, 1.26, 1.3, 1.5, 1.6, 2.0, 2.7];
+    for &std_crop in STANDARD_CROPS {
+        if ((raw_crop - std_crop) / std_crop).abs() <= 0.05 {
+            return Some(std_crop as f32);
+        }
+    }
+    None
 }
 
 /// Convert GPS rational value to decimal degrees.
@@ -234,6 +503,14 @@ pub(super) fn parse_ascii_field(value: &exif::Value) -> Option<String> {
 pub(super) fn build_exif_changes(
     req: &ExifWriteRequest,
 ) -> Result<(Vec<Tag>, Vec<Field>), crate::error::AppError> {
+    build_exif_changes_with_comment(req, None)
+}
+
+/// 根据写入请求与文件现有的 `UserComment` 构建待替换 Tag 列表及新字段列表。
+pub(super) fn build_exif_changes_with_comment(
+    req: &ExifWriteRequest,
+    existing_comment: Option<&str>,
+) -> Result<(Vec<Tag>, Vec<Field>), crate::error::AppError> {
     let mut tags_to_replace: Vec<Tag> = Vec::new();
 
     if req.datetime.is_some() {
@@ -251,6 +528,12 @@ pub(super) fn build_exif_changes(
     }
     if req.focal_length.is_some() {
         tags_to_replace.push(Tag::FocalLength);
+    }
+    if req.focal_length_35mm.is_some() {
+        tags_to_replace.push(Tag::FocalLengthIn35mmFilm);
+    }
+    if req.film_format.is_some() || req.film_stock.is_some() {
+        tags_to_replace.push(Tag::UserComment);
     }
     if req.shutter_speed.is_some() {
         tags_to_replace.push(Tag::ExposureTime);
@@ -320,6 +603,30 @@ pub(super) fn build_exif_changes(
             ifd_num: In::PRIMARY,
             value: Value::Rational(vec![Rational { num, denom: 1000 }]),
         });
+    }
+
+    if let Some(fl35) = req.focal_length_35mm {
+        if fl35 > 0 {
+            new_fields.push(Field {
+                tag: Tag::FocalLengthIn35mmFilm,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![fl35]),
+            });
+        }
+    }
+
+    if req.film_format.is_some() || req.film_stock.is_some() {
+        if let Some(merged) = merge_film_meta_comment(
+            existing_comment,
+            req.film_format.as_deref(),
+            req.film_stock.as_deref(),
+        ) {
+            new_fields.push(Field {
+                tag: Tag::UserComment,
+                ifd_num: In::PRIMARY,
+                value: Value::Undefined(encode_user_comment(&merged), 0),
+            });
+        }
     }
 
     if let Some(ref ss) = req.shutter_speed {
@@ -405,6 +712,13 @@ pub(super) fn build_exif_changes(
     }
 
     Ok((tags_to_replace, new_fields))
+}
+
+/// 从 JPEG 原始字节中提前读取现有 `UserComment`（用于合并写入 `Format` / `Film` 时保留其他备注）。
+pub(super) fn read_existing_user_comment_from_jpeg(jpeg_data: &[u8]) -> Option<String> {
+    let mut cursor = Cursor::new(jpeg_data);
+    let existing = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    extract_user_comment(&existing)
 }
 
 /// Read existing EXIF from JPEG data, merge with new fields, and serialize.

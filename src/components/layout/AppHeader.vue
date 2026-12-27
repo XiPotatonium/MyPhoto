@@ -6,8 +6,11 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  CalendarDays,
   Check,
+  Focus,
   FolderOpen,
+  Layers,
   LayoutGrid,
   Minus,
   Moon,
@@ -15,7 +18,7 @@ import {
   Sun,
   X,
 } from 'lucide-vue-next'
-import type { SortField, SortOrder } from '../../types/image'
+import type { GroupByMode, SortField, SortOrder } from '../../types/image'
 import type { ViewMode } from '../../stores/appState'
 import PathBreadcrumb from '../browser/PathBreadcrumb.vue'
 
@@ -24,6 +27,7 @@ const props = defineProps<{
   currentPath: string | null
   sortField: SortField
   sortOrder: SortOrder
+  groupBy: GroupByMode
   theme: 'light' | 'dark'
   viewMode: ViewMode
 }>()
@@ -33,6 +37,7 @@ const emit = defineEmits<{
   'open-folder': []
   'sort-field': [field: SortField]
   'sort-order': [order: SortOrder]
+  'group-by': [mode: GroupByMode]
   'toggle-theme': []
   'exit-viewer': []
 }>()
@@ -64,15 +69,31 @@ const orders: { value: SortOrder; label: string }[] = [
   { value: 'asc', label: '升序' },
   { value: 'desc', label: '降序' },
 ]
+const groupOptions: { value: GroupByMode; label: string; shortLabel: string; hint: string }[] = [
+  { value: 'none', label: '不分组', shortLabel: '不分组', hint: '连续网格平铺' },
+  { value: 'date', label: '按拍摄日期', shortLabel: '按日期', hint: '每天一组' },
+  { value: 'focal', label: '按焦段分组', shortLabel: '按焦段', hint: '35mm 等效焦距' },
+]
 
 const sortOpen = ref(false)
 const sortBtn = ref<HTMLElement | null>(null)
 const sortMenuRef = ref<HTMLElement | null>(null)
 const menuStyle = ref<Record<string, string>>({})
 
+const groupOpen = ref(false)
+const groupBtn = ref<HTMLElement | null>(null)
+const groupMenuRef = ref<HTMLElement | null>(null)
+const groupMenuStyle = ref<Record<string, string>>({})
+
 const activeFieldLabel = computed(
   () => fields.find(f => f.value === props.sortField)?.label ?? '文件名',
 )
+
+const activeGroupOption = computed(
+  () => groupOptions.find(g => g.value === props.groupBy) ?? groupOptions[0],
+)
+
+const groupTitle = computed(() => `分组：${activeGroupOption.value.label}（点击更改）`)
 
 const sortTitle = computed(() => {
   const order = props.sortOrder === 'asc' ? '升序' : '降序'
@@ -80,6 +101,7 @@ const sortTitle = computed(() => {
 })
 
 function toggleSortMenu() {
+  groupOpen.value = false
   if (sortOpen.value) {
     sortOpen.value = false
     return
@@ -93,16 +115,35 @@ function toggleSortMenu() {
   sortOpen.value = true
 }
 
-function onDocMouseDown(e: MouseEvent) {
-  if (!sortOpen.value) return
-  const target = e.target as Node
-  if (sortMenuRef.value?.contains(target) || sortBtn.value?.contains(target)) return
+function toggleGroupMenu() {
   sortOpen.value = false
+  if (groupOpen.value) {
+    groupOpen.value = false
+    return
+  }
+  const rect = groupBtn.value?.getBoundingClientRect()
+  if (!rect) return
+  groupMenuStyle.value = {
+    right: `${Math.max(8, window.innerWidth - rect.right)}px`,
+    top: `${rect.bottom + 6}px`,
+  }
+  groupOpen.value = true
+}
+
+function onDocMouseDown(e: MouseEvent) {
+  const target = e.target as Node
+  if (sortOpen.value && !sortMenuRef.value?.contains(target) && !sortBtn.value?.contains(target)) {
+    sortOpen.value = false
+  }
+  if (groupOpen.value && !groupMenuRef.value?.contains(target) && !groupBtn.value?.contains(target)) {
+    groupOpen.value = false
+  }
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && sortOpen.value) {
+  if (e.key === 'Escape' && (sortOpen.value || groupOpen.value)) {
     sortOpen.value = false
+    groupOpen.value = false
     e.preventDefault()
     e.stopPropagation()
   }
@@ -118,13 +159,19 @@ function chooseOrder(value: SortOrder) {
   sortOpen.value = false
 }
 
-watch(sortOpen, open => {
-  if (open) document.addEventListener('mousedown', onDocMouseDown)
+function chooseGroupBy(value: GroupByMode) {
+  emit('group-by', value)
+  groupOpen.value = false
+}
+
+watch([sortOpen, groupOpen], ([sOpen, gOpen]) => {
+  if (sOpen || gOpen) document.addEventListener('mousedown', onDocMouseDown)
   else document.removeEventListener('mousedown', onDocMouseDown)
 })
 
 function closeOnResize() {
   sortOpen.value = false
+  groupOpen.value = false
 }
 
 onMounted(() => {
@@ -183,6 +230,23 @@ onBeforeUnmount(() => {
           </button>
           <span class="header-divider header-divider--subtle" aria-hidden="true" />
         </template>
+
+        <button
+          ref="groupBtn"
+          type="button"
+          class="header-btn header-btn--text"
+          :class="(groupOpen || groupBy !== 'none') && 'header-btn--active'"
+          :title="groupTitle"
+          :aria-label="groupTitle"
+          :aria-expanded="groupOpen"
+          aria-haspopup="menu"
+          @click="toggleGroupMenu"
+        >
+          <CalendarDays v-if="groupBy === 'date'" class="h-3.5 w-3.5 text-[var(--selection-accent)]" aria-hidden="true" />
+          <Focus v-else-if="groupBy === 'focal'" class="h-3.5 w-3.5 text-[var(--selection-accent)]" aria-hidden="true" />
+          <Layers v-else class="h-3.5 w-3.5" aria-hidden="true" />
+          <span class="sort-pill-label">{{ activeGroupOption.shortLabel }}</span>
+        </button>
 
         <button
           ref="sortBtn"
@@ -287,6 +351,34 @@ onBeforeUnmount(() => {
             <ArrowDown v-else class="h-3.5 w-3.5 sort-menu-hint" aria-hidden="true" />
             <span>{{ opt.label }}</span>
             <Check v-if="props.sortOrder === opt.value" class="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </Transition>
+
+      <Transition name="sort-menu">
+        <div
+          v-if="groupOpen"
+          ref="groupMenuRef"
+          role="menu"
+          class="sort-menu sort-menu--wide"
+          :style="groupMenuStyle"
+        >
+          <div class="sort-menu-caption">分组方式</div>
+          <button
+            v-for="opt in groupOptions"
+            :key="opt.value"
+            type="button"
+            role="menuitemradio"
+            :aria-checked="props.groupBy === opt.value"
+            class="sort-menu-item"
+            :class="props.groupBy === opt.value && 'sort-menu-item--active'"
+            @click="chooseGroupBy(opt.value)"
+          >
+            <div class="group-opt-copy">
+              <span>{{ opt.label }}</span>
+              <span class="group-opt-hint">{{ opt.hint }}</span>
+            </div>
+            <Check v-if="props.groupBy === opt.value" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </button>
         </div>
       </Transition>
@@ -464,6 +556,24 @@ onBeforeUnmount(() => {
   color: var(--popover-foreground);
   backdrop-filter: blur(16px);
   box-shadow: var(--shadow-dialog);
+}
+
+.sort-menu--wide {
+  width: 212px;
+}
+
+.group-opt-copy {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.group-opt-hint {
+  font-size: 11px;
+  font-weight: var(--font-weight-normal);
+  color: var(--fg-dim);
 }
 
 .sort-menu-caption {

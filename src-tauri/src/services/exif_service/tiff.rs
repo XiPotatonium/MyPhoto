@@ -21,6 +21,8 @@ const TAG_EXPOSURE_TIME: u16 = 33434;
 const TAG_FNUMBER: u16 = 33437;
 const TAG_ISO: u16 = 34855;
 const TAG_FOCAL_LENGTH: u16 = 37386;
+const TAG_USER_COMMENT: u16 = 37510;
+const TAG_FOCAL_LENGTH_35MM: u16 = 41989;
 const TAG_LENS_MODEL: u16 = 42036;
 
 // GPS IFD tags
@@ -31,10 +33,11 @@ const TAG_GPS_LONGITUDE_REF: u16 = 3;
 const TAG_GPS_LONGITUDE: u16 = 4;
 
 // TIFF field types
+const TYPE_BYTE: u16 = 1;
 const TYPE_ASCII: u16 = 2;
 const TYPE_SHORT: u16 = 3;
 const TYPE_RATIONAL: u16 = 5;
-const TYPE_BYTE: u16 = 1;
+const TYPE_UNDEFINED: u16 = 7;
 
 // ── Read ──────────────────────────────────────────────────────────────────────
 
@@ -175,11 +178,44 @@ pub fn write_exif_fields_tiff(
         exif_ifd_modified = true;
     }
 
+    if let Some(fl35) = req.focal_length_35mm {
+        if fl35 > 0 {
+            let val = encode_short_inline(fl35, bo);
+            set_or_add_entry(&mut exif_ifd_entries, TAG_FOCAL_LENGTH_35MM, TYPE_SHORT, 1, val, bo);
+            exif_ifd_modified = true;
+        }
+    }
+
     if let Some(ref lens) = req.lens_model {
         let lens_bytes = format!("{}\0", lens);
         let offset = append_data(&mut data, lens_bytes.as_bytes())?;
         set_or_add_entry(&mut exif_ifd_entries, TAG_LENS_MODEL, TYPE_ASCII, lens_bytes.len() as u32, offset, bo);
         exif_ifd_modified = true;
+    }
+
+    if req.film_format.is_some() || req.film_stock.is_some() {
+        let existing_comment = read_inline_or_offset_bytes(&data, &exif_ifd_entries, TAG_USER_COMMENT, bo)
+            .and_then(|bytes| common::decode_user_comment(&bytes));
+        if let Some(merged) = common::merge_film_meta_comment(
+            existing_comment.as_deref(),
+            req.film_format.as_deref(),
+            req.film_stock.as_deref(),
+        ) {
+            let encoded = common::encode_user_comment(&merged);
+            let offset = append_data(&mut data, &encoded)?;
+            set_or_add_entry(
+                &mut exif_ifd_entries,
+                TAG_USER_COMMENT,
+                TYPE_UNDEFINED,
+                encoded.len() as u32,
+                offset,
+                bo,
+            );
+            exif_ifd_modified = true;
+        } else {
+            exif_ifd_entries.retain(|e| e.tag != TAG_USER_COMMENT);
+            exif_ifd_modified = true;
+        }
     }
 
     // ── Apply changes to GPS IFD ──────────────────────────────────────────────
@@ -255,6 +291,34 @@ pub fn write_exif_fields_tiff(
 }
 
 // ── IFD Manipulation Helpers ──────────────────────────────────────────────────
+
+/// 从现有 TIFF 字节流中读取某个 BYTE/ASCII/UNDEFINED IFD 条目的原始字节（用于合并更新 `UserComment`）。
+fn read_inline_or_offset_bytes(
+    data: &[u8],
+    entries: &[TiffIfdEntry],
+    tag: u16,
+    bo: TiffByteOrder,
+) -> Option<Vec<u8>> {
+    let entry = entries.iter().find(|e| e.tag == tag)?;
+    let count = entry.count as usize;
+    if count == 0 {
+        return None;
+    }
+    if count <= 4 {
+        let raw = match bo {
+            TiffByteOrder::LittleEndian => entry.value_offset.to_le_bytes(),
+            TiffByteOrder::BigEndian => entry.value_offset.to_be_bytes(),
+        };
+        return Some(raw[..count].to_vec());
+    }
+    let start = entry.value_offset as usize;
+    let end = start.checked_add(count)?;
+    if end <= data.len() {
+        Some(data[start..end].to_vec())
+    } else {
+        None
+    }
+}
 
 /// Set an existing IFD entry or add a new one.
 fn set_or_add_entry(

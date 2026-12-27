@@ -110,7 +110,13 @@ pub fn write_exif_fields_raf(
     }
 
     // Modify EXIF in the embedded JPEG using shared helpers
-    let (tags_to_replace, new_fields) = common::build_exif_changes(req)?;
+    let existing_comment = if req.film_format.is_some() || req.film_stock.is_some() {
+        common::read_existing_user_comment_from_jpeg(embedded_jpeg)
+    } else {
+        None
+    };
+    let (tags_to_replace, new_fields) =
+        common::build_exif_changes_with_comment(req, existing_comment.as_deref())?;
     let exif_bytes = common::build_merged_exif_bytes(embedded_jpeg, &tags_to_replace, &new_fields)?;
     let new_jpeg = common::build_jpeg_with_exif(embedded_jpeg, &exif_bytes)?;
 

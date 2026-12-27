@@ -1,6 +1,18 @@
 import { reactive } from 'vue'
-import type { ImageGroup, SortField, SortOrder } from '../types/image'
+import type { GroupByMode, ImageGroup, SortField, SortOrder } from '../types/image'
 import type { AppNotice, NoticeLevel, TaskKind, TaskProgress } from '../types/task'
+
+const GROUP_BY_STORAGE_KEY = 'myphoto:group-by:v1'
+
+function loadInitialGroupBy(): GroupByMode {
+  try {
+    const raw = window.localStorage.getItem(GROUP_BY_STORAGE_KEY)
+    if (raw === 'none' || raw === 'date' || raw === 'focal') return raw
+  } catch {
+    // 忽略存储读取异常
+  }
+  return 'none'
+}
 
 interface ConfirmDialogState {
   visible: boolean
@@ -30,6 +42,7 @@ interface AppState {
   currentFilePath: string | null
   sortField: SortField
   sortOrder: SortOrder
+  groupBy: GroupByMode
   viewMode: ViewMode
   exifLoading: boolean
   /// 当前展开的右侧面板；null 表示收起
@@ -86,6 +99,7 @@ const state = reactive<AppState>({
   currentFilePath: null,
   sortField: 'name',
   sortOrder: 'asc',
+  groupBy: loadInitialGroupBy(),
   viewMode: 'browse',
   exifLoading: false,
   activeRightPanel: null,
@@ -143,6 +157,15 @@ export function useAppState() {
 
   function setSortOrder(order: SortOrder) {
     state.sortOrder = order
+  }
+
+  function setGroupBy(mode: GroupByMode) {
+    state.groupBy = mode
+    try {
+      window.localStorage.setItem(GROUP_BY_STORAGE_KEY, mode)
+    } catch {
+      // 忽略存储写入异常
+    }
   }
 
   function setViewMode(mode: ViewMode) {
@@ -249,6 +272,7 @@ export function useAppState() {
     setCurrentFilePath,
     setSortField,
     setSortOrder,
+    setGroupBy,
     setViewMode,
     setExifLoading,
     setActiveRightPanel,

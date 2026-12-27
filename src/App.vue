@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getOrderedGroupPaths, useAppState } from './stores/appState'
 import { useTheme } from './composables/useTheme'
 import { useEditorStore, flushPendingEditSave } from './editor/store'
 import { DEFAULT_EDIT_SOURCE_MAX_DIM } from './utils/mediaUrl'
+import type { FocalBucketId } from './utils/focalLength'
 import type { ExifInfo } from './types/exif'
-import type { ImageGroup, SortField, SortOrder } from './types/image'
+import type { GroupByMode, ImageGroup, SortField, SortOrder } from './types/image'
 import AppHeader from './components/layout/AppHeader.vue'
 import RightToolRail from './components/layout/RightToolRail.vue'
 import StatusBar from './components/layout/StatusBar.vue'
@@ -313,6 +314,21 @@ function handleImageSelected(image: ImageGroup) {
   appState.setCurrentImage(image)
 }
 
+function handleSelectionCleared() {
+  appState.setCurrentImage(null)
+}
+
+async function handleJumpFocal(bucketId: FocalBucketId) {
+  if (appState.state.viewMode !== 'browse') {
+    appState.setViewMode('browse')
+  }
+  if (appState.state.groupBy !== 'focal') {
+    appState.setGroupBy('focal')
+  }
+  await nextTick()
+  await imageBrowserRef.value?.scrollToFocalBucket(bucketId)
+}
+
 function handleFileSelected(image: ImageGroup, filePath: string) {
   if (appState.state.currentImage?.baseName !== image.baseName) {
     appState.setCurrentImage(image, filePath)
@@ -514,12 +530,14 @@ onUnmounted(() => {
       :current-path="appState.state.selectedFolder"
       :sort-field="appState.state.sortField"
       :sort-order="appState.state.sortOrder"
+      :group-by="appState.state.groupBy"
       :theme="resolvedTheme"
       :view-mode="appState.state.viewMode"
       @navigate="handleFolderOpen"
       @open-folder="openRootDirectory"
       @sort-field="(v: SortField) => appState.setSortField(v)"
       @sort-order="(v: SortOrder) => appState.setSortOrder(v)"
+      @group-by="(v: GroupByMode) => appState.setGroupBy(v)"
       @toggle-theme="toggleTheme"
       @exit-viewer="handleExitViewer"
     />
@@ -547,9 +565,11 @@ onUnmounted(() => {
             :selected-folder="appState.state.selectedFolder"
             :sort-field="appState.state.sortField"
             :sort-order="appState.state.sortOrder"
+            :group-by="appState.state.groupBy"
             :active-file-path="appState.state.currentFilePath"
             @image-selected="handleImageSelected"
             @file-selected="handleFileSelected"
+            @selection-cleared="handleSelectionCleared"
             @image-dblclick="handleImageDblClick"
             @folder-open="handleFolderOpen"
             @open-folder-requested="openRootDirectory"
@@ -567,8 +587,13 @@ onUnmounted(() => {
           v-if="appState.state.activeRightPanel === 'info'"
           :image="appState.state.currentImage"
           :active-file-path="appState.state.currentFilePath"
+          :selected-folder="appState.state.selectedFolder"
+          :direct-images="imageBrowserRef?.rawImages ?? []"
+          :folder-count="appState.state.stats.folderCount"
+          :exif-loading="appState.state.exifLoading"
           @close="appState.setActiveRightPanel(null)"
           @rate="applyRatingToTargets"
+          @jump-focal="handleJumpFocal"
         />
         <DevelopPanel
           v-else-if="appState.state.activeRightPanel === 'edit'"
@@ -580,6 +605,8 @@ onUnmounted(() => {
       <!-- 最右侧 40px 竖向功能轨 -->
       <RightToolRail
         :active-panel="appState.state.activeRightPanel"
+        :has-selected-image="!!appState.state.currentImage"
+        :has-selected-folder="!!appState.state.selectedFolder"
         @toggle="handleToggleRightPanel"
       />
     </div>

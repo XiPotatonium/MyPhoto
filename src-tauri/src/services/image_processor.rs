@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
@@ -222,4 +223,148 @@ fn scan_single_folder(name: String, path: PathBuf) -> FolderItem {
         photo_count: stems.len(),
         cover_path: cover_compressed.or(cover_any),
     }
+}
+
+/// 递归扫描目录树发现的照片组主文件集合（同名 JPG+RAW 在同目录去重为 1 张）。
+pub struct RecursivePhotoDiscovery {
+    pub primary_paths: Vec<PathBuf>,
+    pub folder_count: usize,
+    pub direct_photo_count: usize,
+    pub cancelled: bool,
+}
+
+/// 用于 EXIF 统计读取的同组文件优先级：数值越小越优先（JPG 头部读取最快，其次含 EXIF 的 RAW/TIF）。
+fn exif_source_priority(ext: &str) -> u8 {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => 0,
+        "raf" | "dng" | "tif" | "tiff" | "fff" | "3f" => 1,
+        "png" => 2,
+        "bmp" => 3,
+        _ => 4,
+    }
+}
+
+/// 递归遍历目录树，按目录内同名 stem 去重收集每张照片组的最佳 EXIF 读取源文件。
+/// 跳过隐藏目录/文件（`.` 开头），并用 canonical 路径集合防止符号链接死循环。
+pub fn collect_recursive_photo_groups<F>(
+    root_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_dir_visited: F,
+) -> Result<RecursivePhotoDiscovery, std::io::Error>
+where
+    F: FnMut(usize, usize),
+{
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: Vec<PathBuf> = vec![root_dir.to_path_buf()];
+    let mut primary_paths: Vec<PathBuf> = Vec::new();
+    let mut folder_count: usize = 0;
+    let mut direct_photo_count: usize = 0;
+    let mut is_root = true;
+
+    while let Some(dir) = queue.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RecursivePhotoDiscovery {
+                primary_paths,
+                folder_count,
+                direct_photo_count,
+                cancelled: true,
+            });
+        }
+
+        if let Ok(canon) = std::fs::canonicalize(&dir) {
+            if !visited.insert(canon) {
+                continue;
+            }
+        }
+
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if is_root {
+                    return Err(e);
+                }
+                continue;
+            }
+        };
+
+        if !is_root {
+            folder_count += 1;
+        }
+
+        // 同目录内按 stem 去重，保留 EXIF 读取优先级最高的文件
+        let mut groups: HashMap<String, (u8, PathBuf)> = HashMap::new();
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+
+        for entry in entries.filter_map(|e| e.ok()) {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let (is_dir, is_file) = if file_type.is_symlink() {
+                match std::fs::metadata(&path) {
+                    Ok(m) => (m.is_dir(), m.is_file()),
+                    Err(_) => continue,
+                }
+            } else {
+                (file_type.is_dir(), file_type.is_file())
+            };
+
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+
+            if is_dir {
+                child_dirs.push(path);
+                continue;
+            }
+            if !is_file {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !is_image_file(ext) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+
+            let prio = exif_source_priority(ext);
+            let stem_key = stem.to_ascii_lowercase();
+            match groups.get_mut(&stem_key) {
+                Some((cur_prio, cur_path)) => {
+                    if prio < *cur_prio {
+                        *cur_prio = prio;
+                        *cur_path = path;
+                    }
+                }
+                None => {
+                    groups.insert(stem_key, (prio, path));
+                }
+            }
+        }
+
+        if is_root {
+            direct_photo_count = groups.len();
+            is_root = false;
+        }
+
+        primary_paths.extend(groups.into_values().map(|(_, p)| p));
+        // 反向压栈以保持大体正序遍历
+        child_dirs.reverse();
+        queue.extend(child_dirs);
+
+        on_dir_visited(folder_count, primary_paths.len());
+    }
+
+    Ok(RecursivePhotoDiscovery {
+        primary_paths,
+        folder_count,
+        direct_photo_count,
+        cancelled: false,
+    })
 }

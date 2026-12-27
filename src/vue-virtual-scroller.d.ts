@@ -5,6 +5,8 @@ declare module 'vue-virtual-scroller' {
     items: unknown[]
     itemSize: number | null
     minItemSize?: number | string
+    sizeField?: string
+    typeField?: string
     direction?: 'vertical' | 'horizontal'
     keyField?: string
     buffer?: number

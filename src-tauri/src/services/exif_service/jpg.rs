@@ -35,8 +35,14 @@ pub fn write_exif_fields_jpg(
         )));
     }
 
-    let (tags_to_replace, new_fields) = common::build_exif_changes(req)?;
     let original_data = std::fs::read(file_path)?;
+    let existing_comment = if req.film_format.is_some() || req.film_stock.is_some() {
+        common::read_existing_user_comment_from_jpeg(&original_data)
+    } else {
+        None
+    };
+    let (tags_to_replace, new_fields) =
+        common::build_exif_changes_with_comment(req, existing_comment.as_deref())?;
     let exif_bytes = common::build_merged_exif_bytes(&original_data, &tags_to_replace, &new_fields)?;
     let new_jpeg = common::build_jpeg_with_exif(&original_data, &exif_bytes)?;
     common::atomic_write(file_path, &new_jpeg)?;

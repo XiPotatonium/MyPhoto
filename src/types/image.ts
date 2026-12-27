@@ -15,6 +15,7 @@ export interface ImageGroup {
 
 export type SortField = 'name' | 'date' | 'rating'
 export type SortOrder = 'asc' | 'desc'
+export type GroupByMode = 'none' | 'date' | 'focal'
 
 export interface SortOptions {
   field: SortField

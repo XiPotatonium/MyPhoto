@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { Component } from 'vue'
-import { Info, SlidersHorizontal } from 'lucide-vue-next'
+import { FolderOpen, Info, SlidersHorizontal } from 'lucide-vue-next'
 import type { RightPanelId } from '../../stores/appState'
 
 interface ToolDef {
@@ -10,19 +11,29 @@ interface ToolDef {
   icon: Component
 }
 
-defineProps<{
+const props = withDefaults(defineProps<{
   activePanel: RightPanelId | null
-}>()
+  hasSelectedImage?: boolean
+  hasSelectedFolder?: boolean
+}>(), {
+  hasSelectedImage: false,
+  hasSelectedFolder: false,
+})
 
 const emit = defineEmits<{
   toggle: [panel: RightPanelId]
 }>()
 
-/// 右侧功能轨条目列表：照片信息（I）与胶片调色（E）。
-const tools: ToolDef[] = [
-  { id: 'info', label: '照片信息', shortcut: 'I', icon: Info },
+/// 右侧功能轨条目列表：照片/文件夹信息（I）与胶片调色（E）。
+const tools = computed<ToolDef[]>(() => [
+  {
+    id: 'info',
+    label: !props.hasSelectedImage && props.hasSelectedFolder ? '文件夹信息' : '照片信息',
+    shortcut: 'I',
+    icon: !props.hasSelectedImage && props.hasSelectedFolder ? FolderOpen : Info,
+  },
   { id: 'edit', label: '胶片调色', shortcut: 'E', icon: SlidersHorizontal },
-]
+])
 </script>
 
 <template>
